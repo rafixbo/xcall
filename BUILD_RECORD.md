@@ -166,19 +166,38 @@ full premium redesign.
   while the app uses 37 — expected fine; watch CI.
 
 ### CI
-- Run: <TBD — fill after green run> (Android + Windows jobs, both green)
+- Run: https://github.com/rafixbo/xcall/actions/runs/47341290894 —
+  **GREEN, both jobs** (Android 11m+, Windows 6m15s). Took 2 runs: the
+  first (47340079760) failed Android at manifest merge — flutter_phone_lib
+  needs minSdk 26, the app used Flutter's default 24. Fix: `minSdk = 26`
+  in `android/app/build.gradle.kts` (Android 8.0+, commit e9ef09d).
+  Windows was green on both runs.
 - Artifact names: `xcall-android-apk-v1.1`, `xcall-windows-v1.1`
 - `flutter analyze --no-fatal-infos`: clean (1 pre-existing info:
   deprecated `getToken` in push_service.dart, carried from v1).
 - `flutter test`: passes (boot smoke test).
 
-### Artifacts (fill after download + verify)
-- arm64 APK: <size> B, sha256 `<sha>`
-- universal APK: <size> B, sha256 `<sha>`
-- Windows zip: <size> B, sha256 `<sha>` (contains xcall.exe)
-- Source zip: ~/workspace/your_files/xcall-v1.1-source.zip
+### Artifacts (downloaded + verified locally)
+- arm64 APK `app-arm64-v8a-release.apk`: 59,710,439 B (56.9 MB),
+  sha256 `a7761aa047c3fc00871b16eb18c783f5d3b85d27ba616b88a11b367f5fea26a3`,
+  apksigner verify OK (v2 scheme, debug-key signed as in v1)
+- armeabi-v7a APK: 45,154,647 B,
+  sha256 `1d1b6c4a2c61b5412fed222f33e6dbb12c259a1833beecc2a3a19445ef808171`
+- universal APK `app-release.apk`: 162,462,001 B (155 MB — up from 96 MB
+  in v1; the Linphone native libraries are large),
+  sha256 `b9785c1189d8c066a6549822b0a0beaaeb5a480b94ee6714640e629f237e1b87`
+- x86_64 APK: 64,450,765 B,
+  sha256 `957bab88881e367f08b867e852477dd20485270c0f752d5c93c1a40dd3d2325c`
+- Windows zip `xcall-windows-v1.1.zip`: 23,217,270 B (22.1 MB),
+  sha256 `d494825cfb92d15e06b759c64d7c086c32295e3a84c8c008a4d0c0cb95f173e6`,
+  contains `xcall.exe` (849,408 B) + flutter_windows.dll + data/
+- Source zip: ~/workspace/your_files/xcall-v1.1-source.zip (135,430 B,
+  95 files, secrets stripped — none in repo)
 - Local paths: ~/workspace/xcall/artifacts/xcall-android-apk-v1.1/
   and ~/workspace/xcall/artifacts/xcall-windows-v1.1/
+- Download links (GitHub artifacts, need a GitHub login):
+  https://github.com/rafixbo/xcall/actions/runs/47341290894
+  (artifacts: xcall-android-apk-v1.1, xcall-windows-v1.1)
 
 ### What was tested
 - Headless only: analyze + unit smoke test + CI builds.

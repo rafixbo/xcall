@@ -59,7 +59,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: windows/linphone-sdk
-          key: linphone-x64-5.3.4
+          # v2: the first key cached EMPTY import libs (export parsing
+          # bug, run 47361240483) — bump the key so the fetch re-runs.
+          key: linphone-x64-5.3.4-v2
       - name: Fetch Linphone x64 (headers + DLLs + import libs)
         # WHY THIS EXISTS: the official Linphone Desktop SDK zip
         # (linphone-sdk-Desktop-5.3.19.zip) is 32-BIT ONLY — its .lib/.dll
@@ -84,9 +86,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $sdkDir = 'windows/linphone-sdk'
+          # A real liblinphone.lib (thousands of imports) is hundreds of
+          # KB — the 1.5 KB empty libs from the parsing bug must not
+          # count as "cached".
           if ((Test-Path "$sdkDir/lib/liblinphone.lib") -and
               (Test-Path "$sdkDir/lib/bctoolbox.lib") -and
-              (Test-Path "$sdkDir/bin/liblinphone.dll")) {
+              (Test-Path "$sdkDir/bin/liblinphone.dll") -and
+              ((Get-Item "$sdkDir/lib/liblinphone.lib").Length -gt 100000)) {
             Write-Host 'Linphone x64 already cached — skipping fetch.'
             exit 0
           }
@@ -142,25 +148,32 @@ jobs:
           $bctExports = & $dumpbin /exports (Join-Path $appRoot 'bctoolbox.dll')
           if (-not ($bctExports | Select-String -SimpleMatch 'bctbx_list_append')) { throw 'bctoolbox.dll does not export bctbx_list_append' }
           # 5. Generate MSVC import libs from the DLL exports.
-          function New-ImportLib([string]$dllName) {
+          # NOTE: parse with Select-String, NOT foreach + -match — in
+          # this script the foreach form silently matched 0 lines
+          # (run 47361240483 generated empty .libs), while Select-String
+          # on the same dumpbin output works (the export checks above
+          # and the /dependents walk below both use it).
+          function New-ImportLib([string]$dllName, [string]$probeSymbol) {
             $dllPath = Join-Path $appRoot $dllName
             $base = [System.IO.Path]::GetFileNameWithoutExtension($dllName)
             $defPath = Join-Path $env:TEMP "$base.def"
             $outLib = Join-Path $sdkDir "lib/$base.lib"
             New-Item -ItemType Directory -Force -Path "$sdkDir/lib" | Out-Null
             $lines = @("LIBRARY $base", 'EXPORTS')
-            foreach ($line in (& $dumpbin /exports $dllPath)) {
-              if ($line -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*$') {
-                $lines += $Matches[1]
-              }
-            }
+            $found = & $dumpbin /exports $dllPath | Select-String -Pattern '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*$'
+            foreach ($m in $found) { $lines += $m.Matches.Groups[1].Value }
+            $exportCount = $lines.Count - 2
+            Write-Host "Generating $outLib from $exportCount exports..."
+            if ($exportCount -lt 100) { throw "Export parsing found only $exportCount names for $dllName — refusing to generate an empty import lib" }
             $lines | Set-Content -Path $defPath -Encoding Ascii
-            Write-Host "Generating $outLib from $($lines.Count - 2) exports..."
             & $libTool "/def:$defPath" "/out:$outLib" /machine:x64 | Out-Null
             if (-not (Test-Path $outLib)) { throw "Failed to generate $outLib" }
+            $syms = & $dumpbin /symbols $outLib | Select-String -SimpleMatch $probeSymbol
+            if (-not $syms) { throw "Generated $outLib does not contain $probeSymbol" }
+            Write-Host "Verified $outLib contains $probeSymbol"
           }
-          New-ImportLib 'liblinphone.dll'
-          New-ImportLib 'bctoolbox.dll'
+          New-ImportLib 'liblinphone.dll' '__imp_linphone_factory_get'
+          New-ImportLib 'bctoolbox.dll' '__imp_bctbx_list_append'
           # 6. Copy the DLL dependency closure (liblinphone + bctoolbox +
           # everything they load that ships with the app; system DLLs are
           # skipped — they come from System32 on Rafi's PC).

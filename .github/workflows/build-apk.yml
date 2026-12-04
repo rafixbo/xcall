@@ -77,6 +77,10 @@ jobs:
       - name: Analyze
         run: flutter analyze --no-fatal-infos
       - name: Build Windows release
+        env:
+          # Absolute path: the plugin's CMake cannot rely on a relative
+          # path (Flutter symlinks plugins into windows/flutter/ephemeral).
+          LINPHONE_SDK_DIR: ${{ github.workspace }}\windows\linphone-sdk
         run: flutter build windows --release
       - name: Verify Windows bundle (Linphone DLLs present)
         shell: pwsh

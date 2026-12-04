@@ -58,6 +58,14 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin)
 #   <sdk>/bin/*.dll
 if(DEFINED ENV{LINPHONE_SDK_DIR})
   set(LINPHONE_SDK_DIR "$ENV{LINPHONE_SDK_DIR}")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../windows/linphone-sdk/include/linphone/linphonecore.h")
+  # Local repo layout: plugin at <repo>/plugins/xcall_linphone/windows.
+  set(LINPHONE_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../windows/linphone-sdk")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../linphone-sdk/include/linphone/linphonecore.h")
+  # Build-time layout: Flutter symlinks the plugin into
+  # <repo>/windows/flutter/ephemeral/.plugin_symlinks/xcall_linphone/,
+  # so the SDK is five directories up from here, not three.
+  set(LINPHONE_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../linphone-sdk")
 else()
   set(LINPHONE_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../windows/linphone-sdk")
 endif()

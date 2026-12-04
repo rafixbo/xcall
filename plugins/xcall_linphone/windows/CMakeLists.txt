@@ -100,6 +100,13 @@ if(NOT EXISTS "${LINPHONE_SDK_DIR}/include/linphone/linphonecore.h")
     ".lib files (see .github/workflows/build-apk.yml), or set "
     "LINPHONE_SDK_DIR.")
 endif()
+# Normalize to forward slashes: the path usually comes from the
+# LINPHONE_SDK_DIR env var with Windows backslashes, and install(FILES
+# ...) writes the bundled DLL paths into cmake_install.cmake as quoted
+# CMake strings — a path like D:\a\... breaks parsing with "Invalid
+# character escape '\a'" and the INSTALL target fails (CI run
+# 47377477871). Forward slashes work everywhere in CMake on Windows.
+file(TO_CMAKE_PATH "${LINPHONE_SDK_DIR}" LINPHONE_SDK_DIR)
 if(NOT EXISTS "${LINPHONE_SDK_DIR}/lib/liblinphone.lib")
   message(FATAL_ERROR "liblinphone.lib not found at ${LINPHONE_SDK_DIR}/lib. "
     "The 32-bit .lib from the SDK zip cannot link into an x64 build — "
@@ -117,9 +124,12 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE
 # Flutter copies these next to xcall.exe. bin/ holds the DLL dependency
 # closure assembled by CI (liblinphone + bctoolbox + their deps); the
 # tester/bcunit filters are belt-and-braces in case they ever land there.
+# api-ms-win-crt-* are Universal CRT API-set stubs — part of Windows 10+
+# itself, so they are not bundled (the loader resolves them from System32).
 file(GLOB LINPHONE_RUNTIME_DLLS "${LINPHONE_SDK_DIR}/bin/*.dll")
 list(FILTER LINPHONE_RUNTIME_DLLS EXCLUDE REGEX "tester\\.dll$")
 list(FILTER LINPHONE_RUNTIME_DLLS EXCLUDE REGEX "bcunit\\.dll$")
+list(FILTER LINPHONE_RUNTIME_DLLS EXCLUDE REGEX "api-ms-win-.*\\.dll$")
 set(xcall_linphone_bundled_libraries
   ${LINPHONE_RUNTIME_DLLS}
   PARENT_SCOPE

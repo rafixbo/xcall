@@ -551,6 +551,24 @@ Evaluated in order:
   cmake/MSBuild error text, so the log names no cause. Next step:
   the workflow now builds with `--verbose` so the cmake_install error
   prints in the log.
+- **Windows CI — backslash path breaks cmake_install.cmake (run
+  47377477871, fix in plugins/xcall_linphone/windows/CMakeLists.txt):**
+  the verbose log named it — `CMake Error at cmake_install.cmake:331`:
+  `Syntax error … when parsing string
+  D:\a\xcall\xcall\windows\linphone-sdk/bin/api-ms-win-crt-convert-l1-1-0.dll`
+  — `Invalid character escape '\a'`. The bundled DLL paths came from
+  the `LINPHONE_SDK_DIR` env var (Windows backslashes, workspace
+  `D:\a\...`) and `install(FILES ...)` writes them into
+  cmake_install.cmake as quoted CMake strings, where `\a` is an
+  invalid escape. Configure + compile + link all succeeded (those
+  paths go to the .vcxproj, not to CMake code); only INSTALL failed,
+  once per DLL (30+ identical errors). Fix: `file(TO_CMAKE_PATH
+  "${LINPHONE_SDK_DIR}" LINPHONE_SDK_DIR)` right after the SDK
+  resolution, so every derived path uses forward slashes. Also
+  excluded the 11 `api-ms-win-crt-*` DLLs from the bundle — they are
+  Universal CRT API-set stubs, part of Windows 10+ itself (the loader
+  resolves them from System32); the MSVC runtime DLLs (msvcp140,
+  vcruntime140[_1]) stay bundled. Bundle is now 36 DLLs.
 - **Services audit, reconciled (second audit agent, report arrived
   after commit 5990213 — its findings were checked against the
   post-sweep code; already-fixed items were NOT re-fixed):**

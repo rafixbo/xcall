@@ -178,7 +178,13 @@ jobs:
             }
           }
           # 3. Import libs — (re)generate whenever missing or too small.
-          function New-ImportLib([string]$dllName, [string]$probeSymbol) {
+          # NOTE: do NOT verify the .lib with `dumpbin /symbols` — run
+          # 47370081868 proved lib.exe produces a real 1.2 MB import
+          # lib (3972 exports) yet `dumpbin /symbols` reports 0
+          # `__imp_` symbols for it, so that probe is broken, not the
+          # lib. The size check below + the real link step are the
+          # verification: a bad .lib fails the build with LNK2019.
+          function New-ImportLib([string]$dllName, [int]$minBytes) {
             $dllPath = Join-Path $sdkDir "bin/$dllName"
             $base = [System.IO.Path]::GetFileNameWithoutExtension($dllName)
             $defPath = Join-Path $env:TEMP "$base.def"
@@ -194,16 +200,12 @@ jobs:
             if (-not (Test-Path $outLib)) { throw "Failed to generate $outLib" }
             $libSize = (Get-Item $outLib).Length
             Write-Host "$outLib size: $libSize bytes"
-            if ($libSize -lt 10000) { throw "Generated $outLib is only $libSize bytes — lib.exe produced an empty import lib" }
-            $impCount = (& $dumpbin /symbols $outLib | Select-String -Pattern '__imp_' | Measure-Object).Count
-            Write-Host "$outLib contains $impCount __imp_ symbols"
-            $syms = & $dumpbin /symbols $outLib | Select-String -SimpleMatch $probeSymbol
-            if (-not $syms) { throw "Generated $outLib does not contain $probeSymbol" }
-            Write-Host "Verified $outLib contains $probeSymbol"
+            if ($libSize -lt $minBytes) { throw "Generated $outLib is only $libSize bytes (expected > $minBytes) — lib.exe produced a bad import lib" }
+            Write-Host "Verified $outLib ($libSize bytes)"
           }
           if (-not $libOk) {
-            New-ImportLib 'liblinphone.dll' '__imp_linphone_factory_get'
-            New-ImportLib 'bctoolbox.dll' '__imp_bctbx_list_append'
+            New-ImportLib 'liblinphone.dll' 500000
+            New-ImportLib 'bctoolbox.dll' 50000
           }
           Get-ChildItem "$sdkDir/lib/liblinphone.lib", "$sdkDir/lib/bctoolbox.lib", "$sdkDir/include/linphone/linphonecore.h", "$sdkDir/bin/liblinphone.dll" | Select-Object FullName, Length
           Write-Host "Bundled DLLs: $((Get-ChildItem "$sdkDir/bin/*.dll").Count)"

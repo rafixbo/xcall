@@ -31,7 +31,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: ListTile(
                 title: Text('No SIP accounts yet'),
                 subtitle: Text(
-                    'Add your PBX / VoIP account to start calling. WSS works everywhere; UDP / TLS need the Android app (Linphone).'),
+                    'Add your PBX / VoIP account to start calling. WSS works everywhere; UDP / TLS use the native Linphone engine on Android and Windows.'),
               ),
             ),
           ...state.accounts.map((a) {
@@ -168,7 +168,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 10),
           Text(
-            'Transports: WSS (WebSocket, everywhere) and TCP use the WebSocket engine. UDP and TLS use the native Linphone engine — Android only in v1.1; on Windows a UDP/TLS account fails with a clear reason instead of hanging. amarip.net defaults to UDP 5060 (Semux gateway, no WSS).',
+            'Transports: WSS (WebSocket, everywhere) and TCP use the WebSocket engine. UDP and TLS use the native Linphone engine — Linphone SDK 5.5.x on Android, 5.3.19 on Windows. amarip.net defaults to UDP 5060 (Semux gateway, no WSS).',
             style: Theme.of(context).textTheme.bodySmall,
           ),
           const XSectionLabel('Calls'),
@@ -502,7 +502,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   title: Text('XCALL',
                       style: TextStyle(fontWeight: FontWeight.w800)),
                   subtitle: Text(
-                      'Version 1.1.0+2\nSIP softphone for Android & Windows'),
+                      'Version 1.2.0+3\nSIP softphone for Android & Windows'),
                   isThreeLine: true,
                 ),
                 ListTile(
@@ -514,7 +514,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   contentPadding: EdgeInsets.zero,
                   title: Text('Built with'),
                   subtitle: Text(
-                      'Flutter · sip_ua (SIP over WebSocket) · flutter_webrtc · flutter_phone_lib / Linphone (native UDP/TLS, Android) · flutter_callkit_incoming (mobile) · Firebase Cloud Messaging (client side)'),
+                      'Flutter · sip_ua (SIP over WebSocket) · flutter_webrtc · Linphone (native UDP/TLS: flutter_phone_lib on Android, xcall_linphone plugin on Windows) · flutter_callkit_incoming (mobile) · Firebase Cloud Messaging (client side)'),
                 ),
               ],
             ),
@@ -1099,9 +1099,9 @@ class _AccountEditorScreenState extends State<AccountEditorScreen> {
           Text(
             switch (_account.transport) {
               'UDP' =>
-                'Native Linphone engine (Android only). Works with plain SIP gateways like amarip.net on port 5060.',
+                'Native Linphone engine. Works with plain SIP gateways like amarip.net on port 5060.',
               'TLS' =>
-                'Native Linphone engine (Android only). Encrypted SIP, usually port 5061.',
+                'Native Linphone engine. Encrypted SIP, usually port 5061.',
               'TCP' => 'SIP over TCP via the WebSocket engine.',
               _ =>
                 'SIP over WebSocket — works on Android and Windows. Needs a server with a WSS endpoint.',
@@ -1125,9 +1125,9 @@ class _AccountEditorScreenState extends State<AccountEditorScreen> {
             Padding(
               padding: const EdgeInsets.only(top: 12),
               child: Text(
-                'UDP/TLS accounts run on the native Linphone engine (Android only). '
-                'On Windows this account will show a clear error instead of hanging — '
-                'use WSS there, or the Android app.',
+                'UDP/TLS accounts run on the native Linphone engine '
+                '(Linphone SDK 5.5.x on Android, 5.3.19 on Windows). '
+                'One native account can be live at a time.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ),

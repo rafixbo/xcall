@@ -226,3 +226,128 @@ full premium redesign.
 - Native calls are audio-only; video needs a WSS account.
 - Transfer on native accounts is attended-only (no blind REFER API).
 - flutter_phone_lib is AGPL-3.0 (Linphone SDK) — noted in README.
+
+## v1.2 — 1.2.0+3 (2026-12-04)
+
+### Why v1.2 exists
+Rafi's order, frustrated: "fix all fool". v1.1 on his Windows PC showed
+his amarip.net account as Failed — "UDP/TLS needs the native Linphone
+engine, which is Android-only in v1.1". The v1.1 message was honest; the
+gap was real: Windows had no UDP engine. v1.2 closes the gap.
+
+### Engine choice for Windows UDP (research, then code)
+Evaluated in order:
+- (a) **Dart FFI straight to the liblinphone DLLs** — rejected: the C API
+  is callback- and struct-heavy (proxy config, auth info, call state
+  callbacks, chat rooms); marshalling all of it through dart:ffi and
+  debugging it blind from a Linux VM is the slowest path to a working
+  build.
+- (b) **Custom C++ Flutter plugin wrapping the liblinphone C API —
+  CHOSEN**: C++ is the natural language for this API (official C
+  examples exist), callbacks/threading are straightforward, the Dart
+  side stays a thin MethodChannel, and the plugin template + CMake
+  gives a real compile check in CI.
+- (c) **A maintained Flutter Linphone plugin for Windows** — none exists:
+  `flutter_phone_lib` is Android+iOS only; `linphone_flutter_plugin`
+  0.0.2 is stale and Android-only.
+- SDK: official Linphone Desktop SDK **5.3.19**
+  (https://download.linphone.org/releases/windows/sdk/linphone-sdk-Desktop-5.3.19.zip,
+  2024-02-08, 71 MB — latest stable Desktop zip; 5.3.20 exists only as
+  pre-releases). The SDK is NOT committed (72 MB): CI downloads it
+  (cached by `actions/cache`, key `linphone-sdk-5.3.19`) into
+  `windows/linphone-sdk/` (gitignored) before building. The plugin's
+  CMake links `lib/liblinphone.lib` and bundles every SDK DLL
+  (`bin/*.dll` except the tester-only `bctoolbox-tester.dll` /
+  `bcunit.dll`) into the Windows release via
+  `xcall_linphone_bundled_libraries` — the `flutter_webrtc` pattern.
+- API smoke test before CI: a standalone C++ file exercising every
+  linphone function the plugin uses, compiled with
+  `g++ -fsyntax-only` against the 5.3.19 headers. It caught three real
+  bugs before CI did: (1) `linphone_proxy_config_set_server_addr` takes
+  a **string**, not a LinphoneAddress; (2) `linphone_core_mute_mic`
+  does not exist in 5.3 (the plugin uses `linphone_core_enable_mic`);
+  (3) the chat API I first wrote used deprecated functions —
+  `linphone_core_create_chat_room` (5-arg), `linphone_chat_room_send_message`,
+  `linphone_chat_message_get_text` — and `linphone_core_interpret_url`.
+  All replaced with the modern API: `interpret_url_2(core, url, FALSE)`,
+  `linphone_core_create_chat_room_6` (+ `linphone_chat_room_params_new`
+  + a one-address `bctbx_list_t` participants list),
+  `linphone_chat_room_create_message_from_utf8` +
+  `linphone_chat_message_send`, `linphone_chat_message_get_utf8_text`.
+  The deprecated registration-state callback setter was dropped
+  entirely — the worker thread polls `linphone_proxy_config_get_state()`
+  every 20 ms, so a silent callback can never hang the UI. After the
+  fixes the smoke test compiles with **zero warnings**.
+
+### What changed
+- **New plugin `plugins/xcall_linphone`** (windows-only): C++ worker
+  thread (20 ms loop: queued commands → `linphone_core_iterate()` →
+  proxy-state poll), MethodChannel `xcall_linphone`, methods
+  initialize / register / unregister / call / answer / hangup /
+  sendDtmf / hold / setMuted / setSpeaker (no-op on Windows — no
+  earpiece, audio already on the system default output) / transfer /
+  completeAttendedTransfer / sendMessage / pollEvents /
+  getRegistrationState. Events: `registration{ok|failed|progress|
+  cleared|none, reason}`, `call_state{incoming|progress|ringing|
+  connected|held|ended|failed|released, remote, displayName, reason}`,
+  `call_failed`, `message{from, body}`, `message_failed`. Registration
+  errors surface the real SIP cause (401/403/timeout) via
+  `linphone_reason_to_string` + `linphone_proxy_config_get_error`.
+- **New Dart backend `lib/services/windows_linphone.dart`** — same
+  surface as the Android `LinphoneService` backend: 15s registration
+  timer + 250 ms event poll, incoming creates an `ActiveCall`
+  (`isNative: true`), outgoing bound to the native call id, SIP MESSAGE
+  via the plugin chat room, blind + attended transfer.
+- **`lib/services/linphone_service.dart`** — `isSupported` is now
+  Android **or** Windows; the "Android-only" failure branch is deleted;
+  every method delegates to the Windows backend on Windows. User agent
+  `XCALL/1.2.0 (Linphone)`.
+- **`lib/services/app_state.dart`** — native-engine SIP MESSAGE now
+  routes Windows to the plugin (Android native still honestly
+  unsupported — flutter_phone_lib has no messaging API).
+- **Wording sweep** — every stale v1.1 "Android-only" line removed from
+  the settings screens, about card, transports help, and the empty-state
+  text. Version surfaces now read **1.2.0+3** everywhere
+  (pubspec, settings about, `sip_ua` user agent).
+- **CI** — Windows job downloads the Linphone SDK (cached) before the
+  build and, after the build, verifies the bundle contains
+  `xcall.exe` + `liblinphone.dll` + `xcall_linphone_plugin.dll`
+  (fails the job if any is missing). Artifact names are now
+  `xcall-android-apk-v1.2` / `xcall-windows-v1.2`.
+
+### Deliverables (v1.2 — to fill after CI green)
+- CI run: (fill)
+- Windows zip `xcall-windows-v1.2.zip`: (fill size, sha256, DLL list)
+- arm64 APK / universal APK: (fill sizes, sha256, apksigner result)
+- Source zip: ~/workspace/your_files/xcall-v1.2-source.zip
+- Local paths: ~/workspace/xcall/artifacts/xcall-android-apk-v1.2/
+  and ~/workspace/xcall/artifacts/xcall-windows-v1.2/
+
+### What was tested
+- Headless only: Linphone C API syntax check (zero warnings), `flutter
+  analyze --no-fatal-infos` clean (app + plugin), `flutter test` passes,
+  CI builds.
+- **NOT proven live:** no UDP registration from this VM (its egress
+  blocks outbound UDP — a SIP OPTIONS probe to amarip.net:5060 got
+  PermissionError), no live call on any engine, no Windows run,
+  60fps not measured. Rafi's Windows test is the proof (see below).
+
+### Rafi's Windows test (amarip.net)
+1. Unzip `xcall-windows-v1.2.zip` and run `xcall.exe`.
+2. Settings → Accounts — his amarip.net account should already show
+   Transport **UDP** and port **5060** (auto-defaulted when the domain
+   was amarip.net).
+3. Tap **Retry**, then open **Diagnostics** and tap **Test connection**.
+4. Read the outcome: **Registered** (green pill) = fixed; **401** = wrong
+   password; **403 / 404** = provider-side; **timeout with reason** =
+   network/provider unreachable — all are real answers, none is a hang.
+5. Then make one real call (UDP account) and confirm audio both ways.
+
+### Known limits (v1.2)
+- One native (UDP/TLS) account live at a time per platform; WSS accounts
+  unaffected.
+- SIP MESSAGE works on Windows native accounts; still not available on
+  Android native accounts (flutter_phone_lib has no API).
+- Native calls are audio-only; video needs a WSS account.
+- Windows speaker toggle is a no-op (no earpiece; system default output).
+- The plugin is AGPL-3.0 (Linphone SDK) — noted in README.

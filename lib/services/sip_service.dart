@@ -93,7 +93,8 @@ class _AccountSession {
 /// Common surface of the two SIP engines so AppState can route a call or
 /// an account to the right one without caring which it is.
 ///   - [SipService]: sip_ua, SIP over WebSocket (WSS) + TCP — all platforms.
-///   - LinphoneService: native Linphone core, raw UDP/TLS — Android only.
+///   - LinphoneService: native Linphone core, raw UDP/TLS — Android
+///     (flutter_phone_lib) and Windows (xcall_linphone plugin).
 abstract class SipEngine {
   Future<ActiveCall?> makeCall(String accountId, String target,
       {bool video = false});
@@ -165,7 +166,7 @@ class SipService implements SipEngine {
       ..authorizationUser = account.username
       ..password = password
       ..displayName = account.displayName
-      ..userAgent = 'XCALL/1.0.0 (Flutter sip_ua)'
+      ..userAgent = 'XCALL/1.2.0 (Flutter sip_ua)'
       ..register = account.registerOnStartup
       ..transportType =
           account.transport == 'TCP' ? TransportType.TCP : TransportType.WS

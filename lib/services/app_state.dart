@@ -52,7 +52,8 @@ class AppState extends ChangeNotifier {
   SipService get sip => _sip;
 
   /// The engine a call/account runs on. WSS/TCP → sip_ua (all platforms);
-  /// UDP/TLS → native Linphone (Android only).
+  /// UDP/TLS → native Linphone (Android via flutter_phone_lib, Windows
+  /// via the xcall_linphone plugin).
   SipEngine _engineFor(ActiveCall c) => c.isNative ? _lin : _sip;
   SipEngine _engineForAccount(SipAccount a) =>
       a.usesNativeEngine ? _lin : _sip;
@@ -338,7 +339,8 @@ class AppState extends ChangeNotifier {
 
   /// Route an account to its engine and start registration, logging the
   /// attempt in Diagnostics first. WSS/TCP → sip_ua; UDP/TLS → Linphone
-  /// (Android) or an immediate clear failure (Windows, v1.1).
+  /// (Android via flutter_phone_lib, Windows via the xcall_linphone
+  /// plugin wrapping the Linphone C API).
   Future<void> _startAccountEngine(SipAccount account, String password) async {
     final diag = _diagFor(account.id, account);
     diag.lastAttemptAt = DateTime.now();
@@ -891,11 +893,21 @@ class AppState extends ChangeNotifier {
       return 'No registered SIP account — message saved as failed. SIP MESSAGE needs a server that supports it.';
     }
     if (account.usesNativeEngine) {
-      // flutter_phone_lib exposes no SIP MESSAGE API.
+      // Windows native engine CAN send SIP MESSAGE (Linphone chat room);
+      // Android's flutter_phone_lib exposes no messaging API.
+      if (Platform.isWindows) {
+        final ok = await _lin.sendSipMessage(account.id, peer, body);
+        msg.status = ok ? MsgStatus.sent : MsgStatus.failed;
+        await _saveAll();
+        notifyListeners();
+        return ok
+            ? null
+            : 'The Windows Linphone engine did not accept the SIP MESSAGE.';
+      }
       msg.status = MsgStatus.failed;
       await _saveAll();
       notifyListeners();
-      return 'SIP MESSAGE is not available on UDP/TLS accounts in v1.1 (the Linphone plugin has no messaging API) — use a WSS account for SMS.';
+      return 'SIP MESSAGE is not available on UDP/TLS accounts on Android (the Linphone plugin has no messaging API) — use a WSS account for SMS, or the Windows app.';
     }
     final ok = await _sip.sendSipMessage(account.id, peer, body);
     msg.status = ok ? MsgStatus.sent : MsgStatus.failed;

@@ -46,3 +46,9 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Linphone Windows SDK (72 MB, downloaded by CI — see .github/workflows/build-apk.yml).
+# Never commit the SDK binaries.
+windows/linphone-sdk/
+linphone-sdk.zip
+linphone-sdk-tmp/

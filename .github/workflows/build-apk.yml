@@ -34,7 +34,7 @@ jobs:
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: xcall-android-apk-v1.1
+          name: xcall-android-apk-v1.2
           path: |
             build/app/outputs/flutter-apk/app-release.apk
             build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
@@ -55,18 +55,44 @@ jobs:
           cache: true
       - name: Enable Windows desktop
         run: flutter config --enable-windows-desktop
+      - name: Cache Linphone SDK (Windows)
+        uses: actions/cache@v4
+        with:
+          path: windows/linphone-sdk
+          key: linphone-sdk-5.3.19
+      - name: Download Linphone SDK (Windows)
+        # The xcall_linphone plugin links liblinphone.lib and bundles the
+        # SDK runtime DLLs; the SDK (72 MB) is not committed to the repo.
+        # Source: https://download.linphone.org/releases/windows/sdk/
+        #   linphone-sdk-Desktop-5.3.19.zip (latest stable Desktop SDK).
+        shell: pwsh
+        run: |
+          if (-not (Test-Path windows/linphone-sdk/lib/liblinphone.lib)) {
+            Invoke-WebRequest -Uri https://download.linphone.org/releases/windows/sdk/linphone-sdk-Desktop-5.3.19.zip -OutFile $env:TEMP/linphone-sdk.zip
+            Expand-Archive $env:TEMP/linphone-sdk.zip -DestinationPath $env:TEMP/linphone-sdk-tmp -Force
+            New-Item -ItemType Directory -Force -Path windows/linphone-sdk | Out-Null
+            Copy-Item $env:TEMP/linphone-sdk-tmp/linphone-sdk/win32/* windows/linphone-sdk -Recurse -Force
+          }
+          Get-ChildItem windows/linphone-sdk/lib/liblinphone.lib, windows/linphone-sdk/include/linphone/linphonecore.h, windows/linphone-sdk/bin/liblinphone.dll | Select-Object FullName, Length
       - name: Analyze
         run: flutter analyze --no-fatal-infos
       - name: Build Windows release
         run: flutter build windows --release
+      - name: Verify Windows bundle (Linphone DLLs present)
+        shell: pwsh
+        run: |
+          Get-ChildItem build\windows\x64\runner\Release\*.dll | Select-Object Name, Length
+          if (-not (Test-Path build\windows\x64\runner\Release\liblinphone.dll)) { throw 'liblinphone.dll missing from bundle' }
+          if (-not (Test-Path build\windows\x64\runner\Release\xcall_linphone_plugin.dll)) { throw 'xcall_linphone_plugin.dll missing from bundle' }
+          if (-not (Test-Path build\windows\x64\runner\Release\xcall.exe)) { throw 'xcall.exe missing' }
       - name: Zip Windows release
         shell: pwsh
         run: |
-          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath xcall-windows-v1.1.zip
-          Get-ChildItem xcall-windows-v1.1.zip | Select-Object Name, Length
+          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath xcall-windows-v1.2.zip
+          Get-ChildItem xcall-windows-v1.2.zip | Select-Object Name, Length
       - name: Upload Windows zip
         uses: actions/upload-artifact@v4
         with:
-          name: xcall-windows-v1.1
-          path: xcall-windows-v1.1.zip
+          name: xcall-windows-v1.2
+          path: xcall-windows-v1.2.zip
           if-no-files-found: error

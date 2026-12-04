@@ -1,0 +1,23 @@
+name: xcall_linphone
+description: "Windows-only Flutter plugin wrapping the Linphone C API (liblinphone 5.3.19) for raw SIP over UDP/TLS. Used by XCALL; not a general-purpose plugin."
+version: 1.2.0
+homepage: https://github.com/rafixbo/xcall
+
+environment:
+  sdk: ^3.9.0
+  flutter: ">=3.35.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  plugin:
+    platforms:
+      windows:
+        pluginClass: XcallLinphonePluginCApi

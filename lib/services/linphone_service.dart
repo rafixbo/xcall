@@ -6,32 +6,28 @@ import 'package:uuid/uuid.dart';
 
 import '../models.dart';
 import 'sip_service.dart';
+import 'windows_linphone.dart';
 
 const _uuid = Uuid();
 
-/// Native SIP engine (UDP / TLS) via Linphone, Android-only.
+/// Native SIP engine (UDP / TLS) via Linphone — Android via
+/// `flutter_phone_lib` (Linphone SDK 5.5.x), Windows via the
+/// `xcall_linphone` plugin wrapping the Linphone C API (Desktop SDK
+/// 5.3.19, see plugins/xcall_linphone). One native account can be live
+/// at a time on each platform (single LinphoneCore). WSS accounts on the
+/// sip_ua engine are unaffected and stay multi-account as in v1.
 ///
-/// Research (2026-12-04): sip_ua cannot do raw UDP SIP at all. Of the
-/// Flutter Linphone options, `linphone_flutter_plugin` (0.0.2, 2024, Android
-/// only) is stale and unmaintained, and `flutter_phone_lib` (vialerapp.com,
-/// AGPL-3.0, Linphone SDK 5.5.x, actively maintained, requires Flutter
-/// 3.47+) is Android + iOS only — NO maintained Flutter Linphone plugin
-/// exists for Windows. So in v1.1:
-///   - Android: UDP/TLS accounts run on this engine (real Linphone core:
-///     registration, calls, DTMF, hold, mute, speaker, attended transfer).
-///   - Windows: UDP/TLS accounts fail fast with a clear reason (see
-///     AppState) — use WSS there, or the Android app for this account.
-///     The remaining work (a custom C++ Flutter plugin around the
-///     liblinphone Windows SDK) is tracked in BUILD_RECORD + README, not
-///     faked here.
-/// Only ONE native account can be live at a time (flutter_phone_lib is a
-/// single-account singleton). Starting a second UDP/TLS account stops the
-/// first; WSS accounts on the sip_ua engine are unaffected and stay
-/// multi-account as in v1.
+/// v1.2: Windows is no longer "Android-only" — a UDP/TLS account on
+/// Windows now registers through the real native engine instead of
+/// failing fast with an explanatory message.
 class LinphoneService implements SipEngine {
-  LinphoneService(this._cb);
+  LinphoneService(this._cb) : _win = WindowsLinphoneBackend(_cb);
 
   final SipCallbacks _cb;
+
+  /// Windows backend. Only used when Platform.isWindows; on Android the
+  /// flutter_phone_lib code below is used instead.
+  final WindowsLinphoneBackend _win;
 
   fpl.PhoneLib? _lib;
   StreamSubscription<fpl.Event>? _eventsSub;
@@ -41,7 +37,7 @@ class LinphoneService implements SipEngine {
   final Map<String, ActiveCall> _byFplUuid = {};
   ActiveCall? _outgoingProvisional;
 
-  bool get isSupported => Platform.isAndroid;
+  bool get isSupported => Platform.isAndroid || Platform.isWindows;
 
   /// The one native account currently live, if any.
   String? get activeAccountId => _activeAccountId;
@@ -49,17 +45,13 @@ class LinphoneService implements SipEngine {
   void dispose() {
     _eventsSub?.cancel();
     _regPollTimer?.cancel();
+    _win.dispose();
   }
 
   Future<void> startAccount(SipAccount account, String password) async {
-    if (!isSupported) {
-      _cb.onRegistration(
-        account.id,
-        RegState.failed,
-        'UDP/TLS needs the native Linphone engine, which is Android-only in v1.1. '
-        'On Windows, switch this account to WSS (if your provider offers it) '
-        'or use the Android app for ${account.username}@${account.domain}.',
-      );
+    // Windows has its own native backend (xcall_linphone plugin).
+    if (Platform.isWindows) {
+      await _win.startAccount(account, password);
       return;
     }
     // One native account at a time — stop the previous one first.
@@ -87,7 +79,7 @@ class LinphoneService implements SipEngine {
             ..preferences = fpl.Preferences.standard
             ..auth = auth;
           return const fpl.ApplicationSetup(
-            userAgent: 'XCALL/1.1.0 (Linphone)',
+            userAgent: 'XCALL/1.2.0 (Linphone)',
           );
         });
         _lib = lib;
@@ -133,6 +125,10 @@ class LinphoneService implements SipEngine {
   }
 
   Future<void> stopAccount(String accountId) async {
+    if (Platform.isWindows) {
+      await _win.stopAccount(accountId);
+      return;
+    }
     _regPollTimer?.cancel();
     if (_activeAccountId == accountId) {
       _activeAccountId = null;
@@ -145,6 +141,10 @@ class LinphoneService implements SipEngine {
   }
 
   Future<void> stopAll() async {
+    if (Platform.isWindows) {
+      await _win.stopAll();
+      return;
+    }
     if (_activeAccountId != null) await stopAccount(_activeAccountId!);
   }
 
@@ -157,6 +157,9 @@ class LinphoneService implements SipEngine {
     String target, {
     bool video = false,
   }) async {
+    if (Platform.isWindows) {
+      return _win.makeCall(accountId, target, video: video);
+    }
     if (!isSupported || _lib == null) return null;
     final dest = _normalizeTarget(target);
     try {
@@ -185,6 +188,10 @@ class LinphoneService implements SipEngine {
   @override
   Future<void> answerCall(ActiveCall ac) async {
     if (ac.isDemo) return;
+    if (Platform.isWindows) {
+      await _win.answerCall(ac);
+      return;
+    }
     try {
       await _lib?.actions.answer();
     } catch (_) {}
@@ -193,6 +200,10 @@ class LinphoneService implements SipEngine {
   @override
   Future<void> hangupCall(ActiveCall ac) async {
     if (ac.isDemo) return;
+    if (Platform.isWindows) {
+      await _win.hangupCall(ac);
+      return;
+    }
     try {
       // Decline for a ringing incoming call, end otherwise.
       if (ac.direction == CallDirection.incoming &&
@@ -213,6 +224,10 @@ class LinphoneService implements SipEngine {
       _cb.onCallState(ac);
       return;
     }
+    if (Platform.isWindows) {
+      _win.muteCall(ac, mute);
+      return;
+    }
     try {
       if (mute) {
         unawaited(_lib?.audio.mute());
@@ -230,6 +245,10 @@ class LinphoneService implements SipEngine {
       _cb.onCallState(ac);
       return;
     }
+    if (Platform.isWindows) {
+      _win.holdCall(ac, hold);
+      return;
+    }
     ac.held = hold;
     ac.state = hold ? ActiveCallState.held : ActiveCallState.connected;
     try {
@@ -245,23 +264,36 @@ class LinphoneService implements SipEngine {
   @override
   void sendDtmf(ActiveCall ac, String tone) {
     if (ac.isDemo) return;
+    if (Platform.isWindows) {
+      _win.sendDtmf(ac, tone);
+      return;
+    }
     try {
       unawaited(_lib?.actions.sendDtmf(tone));
     } catch (_) {}
   }
 
-  /// flutter_phone_lib exposes attended transfer only (no blind REFER):
-  /// begin the transfer to the target; AppState completes it with
-  /// [completeAttendedTransfer] once the second leg connects.
+  /// Blind transfer (REFER). On Android flutter_phone_lib exposes
+  /// attended transfer only, so blindTransfer begins one and AppState
+  /// completes it with [completeAttendedTransfer] once the second leg
+  /// connects. On Windows the native plugin does a real blind REFER.
   @override
   void blindTransfer(ActiveCall ac, String target) {
     if (ac.isDemo) return;
+    if (Platform.isWindows) {
+      _win.blindTransfer(ac, target);
+      return;
+    }
     try {
       unawaited(_lib?.actions.beginAttendedTransfer(_normalizeTarget(target)));
     } catch (_) {}
   }
 
   Future<void> completeAttendedTransfer() async {
+    if (Platform.isWindows) {
+      await _win.completeAttendedTransfer();
+      return;
+    }
     try {
       await _lib?.actions.completeAttendedTransfer();
     } catch (_) {}
@@ -270,6 +302,12 @@ class LinphoneService implements SipEngine {
   @override
   void setSpeaker(ActiveCall ac, bool on) {
     ac.speaker = on;
+    if (Platform.isWindows) {
+      // Windows has no earpiece: audio already goes to the system
+      // default output device (see WindowsLinphoneBackend.setSpeaker).
+      _win.setSpeaker(ac, on);
+      return;
+    }
     try {
       unawaited(_lib?.audio.routeAudio(
         on ? fpl.AudioRoute.speaker : fpl.AudioRoute.phone,
@@ -278,11 +316,16 @@ class LinphoneService implements SipEngine {
     _cb.onCallState(ac);
   }
 
-  /// SIP MESSAGE is not exposed by flutter_phone_lib — always false so
-  /// AppState can report it honestly instead of pretending it sent.
+  /// SIP MESSAGE: available on the Windows native engine (the plugin
+  /// sends it via a Linphone chat room). NOT exposed by flutter_phone_lib
+  /// on Android — always false there so AppState can report it honestly
+  /// instead of pretending it sent.
   @override
   Future<bool> sendSipMessage(
       String accountId, String target, String body) async {
+    if (Platform.isWindows) {
+      return _win.sendSipMessage(accountId, target, body);
+    }
     return false;
   }
 

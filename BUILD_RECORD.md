@@ -315,11 +315,25 @@ Evaluated in order:
   (fails the job if any is missing). Artifact names are now
   `xcall-android-apk-v1.2` / `xcall-windows-v1.2`.
 
-### Deliverables (v1.2 — to fill after CI green)
-- CI run: (fill)
-- Windows zip `xcall-windows-v1.2.zip`: (fill size, sha256, DLL list)
-- arm64 APK / universal APK: (fill sizes, sha256, apksigner result)
-- Source zip: ~/workspace/your_files/xcall-v1.2-source.zip
+### Deliverables (v1.2 — CI GREEN 2026-12-04)
+- CI run: **47381164778** (commit `ab039c2`), Android APK success +
+  Windows release success. https://github.com/rafixbo/xcall/actions/runs/47381164778
+- Windows zip `xcall-windows-v1.2.zip`: **38,370,749 B**,
+  sha256 `4cdf802233364a1762d3ceacf685cb76308b1602f22a9ea53060e92c754bf27a`.
+  Verified locally: `xcall.exe` present; 45 DLLs including
+  `liblinphone.dll` (15,685,632 B, x64), `bctoolbox.dll`,
+  `belle-sip.dll`, `xcall_linphone_plugin.dll` (150,016 B);
+  no `api-ms-win-*` DLLs (excluded — OS components).
+- arm64 APK `app-arm64-v8a-release.apk`: **59,710,515 B**,
+  sha256 `e34d90e829c3be26845d32834efcf5640f6f50601abcf367ee252755facff529`.
+  Universal APK `app-release.apk`: **162,593,153 B**,
+  sha256 `c942ecf9d59c1b42660b92f1151b4782341ce9ed828d4ab85bcb2688a4a01542`.
+  (Also built: armeabi-v7a 45,220,263 B, x86_64 64,516,377 B.)
+  apksigner verify: both arm64 and universal **Verifies** (v2 scheme;
+  debug-key signed — CI has no release keystore, as in v1/v1.1).
+- Source zip: ~/workspace/your_files/xcall-v1.2-source.zip — **189,056 B**,
+  sha256 `ea22bb44b54f4decaaaad5dbdc6ad9a96c4c9940d054fffddd64f49c16c04445`
+  (`git archive` of HEAD `ab039c2`, tracked files only; secret scan clean).
 - Local paths: ~/workspace/xcall/artifacts/xcall-android-apk-v1.2/
   and ~/workspace/xcall/artifacts/xcall-windows-v1.2/
 

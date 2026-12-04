@@ -68,7 +68,22 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path windows/linphone-sdk/lib/liblinphone.lib)) {
-            Invoke-WebRequest -Uri https://download.linphone.org/releases/windows/sdk/linphone-sdk-Desktop-5.3.19.zip -OutFile $env:TEMP/linphone-sdk.zip
+            # download.linphone.org is occasionally slow to answer from
+            # the runner — retry up to 3 times instead of failing the
+            # whole job on one timeout, and reject a partial download.
+            $url = 'https://download.linphone.org/releases/windows/sdk/linphone-sdk-Desktop-5.3.19.zip'
+            $ok = $false
+            for ($i = 1; $i -le 3 -and -not $ok; $i++) {
+              try {
+                Write-Host "Downloading Linphone SDK (attempt $i/3)..."
+                Invoke-WebRequest -Uri $url -OutFile $env:TEMP/linphone-sdk.zip
+                if ((Get-Item $env:TEMP/linphone-sdk.zip).Length -gt 10000000) { $ok = $true }
+              } catch {
+                Write-Host "Attempt $i failed: $($_.Exception.Message)"
+                if ($i -lt 3) { Start-Sleep -Seconds 15 }
+              }
+            }
+            if (-not $ok) { throw 'Could not download the Linphone SDK after 3 attempts' }
             Expand-Archive $env:TEMP/linphone-sdk.zip -DestinationPath $env:TEMP/linphone-sdk-tmp -Force
             New-Item -ItemType Directory -Force -Path windows/linphone-sdk | Out-Null
             Copy-Item $env:TEMP/linphone-sdk-tmp/linphone-sdk/win32/* windows/linphone-sdk -Recurse -Force

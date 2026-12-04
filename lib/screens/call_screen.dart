@@ -1,0 +1,686 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:provider/provider.dart';
+
+import '../models.dart';
+import '../services/app_state.dart';
+import '../services/sip_service.dart';
+import '../widgets/ui.dart';
+
+/// Full-screen call UI. Shows the incoming screen (ringing pulse +
+/// slide-to-answer) for incoming calls, and the in-call screen otherwise.
+class CallScreen extends StatefulWidget {
+  const CallScreen({super.key});
+
+  @override
+  State<CallScreen> createState() => _CallScreenState();
+}
+
+class _CallScreenState extends State<CallScreen> {
+  Timer? _ticker;
+  bool _showDtmf = false;
+  final TextEditingController _transferNumber = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    _transferNumber.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = context.watch<AppState>();
+    final call = state.currentCall;
+    if (call == null) return const SizedBox.shrink();
+    final incoming = call.direction == CallDirection.incoming &&
+        call.state != ActiveCallState.connected &&
+        call.state != ActiveCallState.held;
+    return Scaffold(
+      backgroundColor: XColors.darkBg,
+      body: SafeArea(
+        child: incoming
+            ? _IncomingView(call: call)
+            : _InCallView(
+                call: call,
+                showDtmf: _showDtmf,
+                onToggleDtmf: () => setState(() => _showDtmf = !_showDtmf),
+                onTransfer: () => _showTransferSheet(context, state, call),
+              ),
+      ),
+    );
+  }
+
+  void _showTransferSheet(
+      BuildContext context, AppState state, ActiveCall call) {
+    _transferNumber.clear();
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => Padding(
+        padding: EdgeInsets.only(
+            bottom: MediaQuery.of(context).viewInsets.bottom,
+            left: 20,
+            right: 20,
+            top: 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text('Transfer call',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 6),
+            const Text(
+                'Blind transfer sends the caller straight to the number. Attended transfer puts the caller on hold, you talk to the second person first, then complete.',
+                style: TextStyle(fontSize: 13)),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _transferNumber,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(
+                labelText: 'Transfer to (number or SIP address)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton(
+                    onPressed: () async {
+                      final err = await state
+                          .blindTransfer(_transferNumber.text);
+                      if (context.mounted) {
+                        Navigator.pop(context);
+                        if (err != null) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text(err)));
+                        }
+                      }
+                    },
+                    child: const Text('Blind transfer'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: () async {
+                      final err = await state
+                          .startAttendedTransfer(_transferNumber.text);
+                      if (context.mounted) {
+                        Navigator.pop(context);
+                        if (err != null) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text(err)));
+                        }
+                      }
+                    },
+                    child: const Text('Attended'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 20),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _IncomingView extends StatelessWidget {
+  const _IncomingView({required this.call});
+  final ActiveCall call;
+
+  @override
+  Widget build(BuildContext context) {
+    final state = context.read<AppState>();
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+      child: Column(
+        children: [
+          const SizedBox(height: 20),
+          Text(
+            call.isDemo ? 'Incoming call · DEMO' : 'Incoming call',
+            style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.65),
+                fontSize: 14,
+                letterSpacing: 1.2),
+          ),
+          if (call.accountId != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              'via ${state.accounts.where((a) => a.id == call.accountId).firstOrNull?.displayName ?? 'account'}',
+              style: TextStyle(
+                  color: Colors.white.withValues(alpha: 0.45), fontSize: 12),
+            ),
+          ],
+          const Spacer(),
+          RingPulse(
+            child: XAvatar(name: call.displayName, size: 128, showMark: true),
+          ),
+          const SizedBox(height: 28),
+          Text(
+            call.displayName,
+            style: const TextStyle(
+                color: Colors.white,
+                fontSize: 30,
+                fontWeight: FontWeight.w800),
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 6),
+          Text(
+            call.remoteNumber,
+            style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.6), fontSize: 17),
+          ),
+          const Spacer(),
+          SlideToAnswer(onAnswered: () => state.answerCurrent()),
+          const SizedBox(height: 18),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              _RoundAction(
+                icon: Icons.message_rounded,
+                label: 'Message',
+                color: Colors.white24,
+                onTap: () {
+                  state.declineCurrent();
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                      content: Text(
+                          'Call declined. Reply from the Messages tab.')));
+                },
+              ),
+              _RoundAction(
+                icon: Icons.call_end_rounded,
+                label: 'Decline',
+                color: XColors.danger,
+                onTap: () => state.declineCurrent(),
+              ),
+              _RoundAction(
+                icon: Icons.phone_rounded,
+                label: 'Answer',
+                color: XColors.emerald,
+                onTap: () => state.answerCurrent(),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+        ],
+      ),
+    );
+  }
+}
+
+class _InCallView extends StatelessWidget {
+  const _InCallView({
+    required this.call,
+    required this.showDtmf,
+    required this.onToggleDtmf,
+    required this.onTransfer,
+  });
+  final ActiveCall call;
+  final bool showDtmf;
+  final VoidCallback onToggleDtmf;
+  final VoidCallback onTransfer;
+
+  @override
+  Widget build(BuildContext context) {
+    final state = context.watch<AppState>();
+    final connected = call.state == ActiveCallState.connected;
+    final status = switch (call.state) {
+      ActiveCallState.initiating => 'Calling…',
+      ActiveCallState.ringing => 'Ringing…',
+      ActiveCallState.connected => fmtDuration(call.durationSeconds),
+      ActiveCallState.held => 'On hold · ${fmtDuration(call.durationSeconds)}',
+      ActiveCallState.ended => 'Call ended',
+      ActiveCallState.failed => 'Call failed${call.endReason != null ? ' — ${call.endReason}' : ''}',
+    };
+    final hasVideo = call.isVideo && call.remoteStream != null;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+      child: Column(
+        children: [
+          if (call.isDemo)
+            Container(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                color: XColors.amber.withValues(alpha: 0.18),
+                borderRadius: BorderRadius.circular(20),
+                border:
+                    Border.all(color: XColors.amber.withValues(alpha: 0.5)),
+              ),
+              child: const Text('DEMO CALL — no real SIP connection',
+                  style: TextStyle(
+                      color: XColors.amber,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 11)),
+            ),
+          const SizedBox(height: 16),
+          if (hasVideo)
+            Expanded(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(20),
+                child: _RemoteVideo(stream: call.remoteStream!),
+              ),
+            )
+          else ...[
+            const SizedBox(height: 24),
+            XAvatar(name: call.displayName, size: 110, showMark: true),
+            const SizedBox(height: 22),
+            Text(
+              call.displayName,
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 28,
+                  fontWeight: FontWeight.w800),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 6),
+            Text(call.remoteNumber,
+                style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.6),
+                    fontSize: 16)),
+            const SizedBox(height: 14),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(status,
+                    style: TextStyle(
+                        color: Colors.white.withValues(alpha: 0.8),
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600)),
+                if (!connected) ...[
+                  const SizedBox(width: 10),
+                  const TypingDots(),
+                ],
+              ],
+            ),
+            const Spacer(),
+          ],
+          if (showDtmf) _DtmfPad(onTone: (t) => state.sendDtmf(t)),
+          if (state.heldCalls.isNotEmpty) ...[
+            Container(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: Colors.white10,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.pause_circle,
+                      color: XColors.amber, size: 20),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '${state.heldCalls.length} call(s) on hold — ${state.heldCalls.map((c) => c.displayName).join(', ')}',
+                      style:
+                          const TextStyle(color: Colors.white, fontSize: 13),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: state.swapCalls,
+                    child: const Text('Swap',
+                        style: TextStyle(color: XColors.emerald)),
+                  ),
+                  if (state.heldCalls.isNotEmpty)
+                    TextButton(
+                      onPressed: () async {
+                        final err = await state.completeAttendedTransfer();
+                        if (err != null && context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text(err)));
+                        }
+                      },
+                      child: const Text('Complete transfer',
+                          style: TextStyle(color: XColors.emerald)),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
+          Wrap(
+            spacing: 18,
+            runSpacing: 14,
+            alignment: WrapAlignment.center,
+            children: [
+              _CallControl(
+                icon: call.muted ? Icons.mic_off_rounded : Icons.mic_rounded,
+                label: call.muted ? 'Unmute' : 'Mute',
+                active: call.muted,
+                onTap: state.toggleMute,
+              ),
+              _CallControl(
+                icon: Icons.volume_up_rounded,
+                label: 'Speaker',
+                active: call.speaker,
+                onTap: state.toggleSpeaker,
+              ),
+              _CallControl(
+                icon: Icons.dialpad_rounded,
+                label: 'Keypad',
+                active: showDtmf,
+                onTap: onToggleDtmf,
+              ),
+              _CallControl(
+                icon: call.held
+                    ? Icons.play_arrow_rounded
+                    : Icons.pause_rounded,
+                label: call.held ? 'Resume' : 'Hold',
+                active: call.held,
+                onTap: state.toggleHold,
+              ),
+              _CallControl(
+                icon: Icons.phone_forwarded_rounded,
+                label: 'Transfer',
+                onTap: onTransfer,
+              ),
+              _CallControl(
+                icon: Icons.person_add_rounded,
+                label: 'Add call',
+                onTap: () => _showAddCall(context, state),
+              ),
+              _CallControl(
+                icon: Icons.group_rounded,
+                label: 'Merge',
+                enabled: false,
+                onTap: () => _showMergeInfo(context),
+              ),
+              _CallControl(
+                icon: call.recording
+                    ? Icons.stop_circle_rounded
+                    : Icons.fiber_manual_record_rounded,
+                label: call.recording ? 'Stop rec' : 'Record',
+                active: call.recording,
+                onTap: () async {
+                  final err = await state.toggleRecording();
+                  if (err != null && context.mounted) {
+                    ScaffoldMessenger.of(context)
+                        .showSnackBar(SnackBar(content: Text(err)));
+                  } else if (context.mounted && !call.recording) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                        content: Text(
+                            'Recording started — microphone only in v1 (see Settings → Recordings). Tell the other party you are recording.')));
+                  }
+                },
+              ),
+              _CallControl(
+                icon: Icons.videocam_rounded,
+                label: 'Video',
+                active: call.isVideo,
+                onTap: () {
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                      content: Text(
+                          'Video calls: place a video call from the dialpad. Mid-call video upgrade needs a re-INVITE — v2.')));
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 26),
+          GestureDetector(
+            onTap: () => state.endCurrent(),
+            child: Container(
+              width: 76,
+              height: 76,
+              decoration: const BoxDecoration(
+                color: XColors.danger,
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(Icons.call_end_rounded,
+                  color: Colors.white, size: 34),
+            ),
+          ),
+          const SizedBox(height: 8),
+          const Text('End call',
+              style: TextStyle(color: Colors.white70, fontSize: 12)),
+          const SizedBox(height: 8),
+        ],
+      ),
+    );
+  }
+
+  void _showAddCall(BuildContext context, AppState state) {
+    final controller = TextEditingController();
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Add call'),
+        content: TextField(
+          controller: controller,
+          keyboardType: TextInputType.phone,
+          decoration: const InputDecoration(
+            labelText: 'Number or SIP address',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () async {
+              final err = await state.addCall(controller.text);
+              if (context.mounted) {
+                Navigator.pop(context);
+                if (err != null) {
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(SnackBar(content: Text(err)));
+                }
+              }
+            },
+            child: const Text('Call'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showMergeInfo(BuildContext context) {
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Conference merge'),
+        content: const Text(
+            'Merging two calls into a conference needs server-side mixing (or a SIP conference bridge). sip_ua does not expose a merge API, so Merge is disabled in v1.\n\nYou can still hold one call and talk on the other, and swap between them.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('OK')),
+        ],
+      ),
+    );
+  }
+}
+
+class _RemoteVideo extends StatefulWidget {
+  const _RemoteVideo({required this.stream});
+  final MediaStream stream;
+
+  @override
+  State<_RemoteVideo> createState() => _RemoteVideoState();
+}
+
+class _RemoteVideoState extends State<_RemoteVideo> {
+  final RTCVideoRenderer _renderer = RTCVideoRenderer();
+
+  @override
+  void initState() {
+    super.initState();
+    _init();
+  }
+
+  Future<void> _init() async {
+    await _renderer.initialize();
+    _renderer.srcObject = widget.stream;
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didUpdateWidget(covariant _RemoteVideo oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.stream != widget.stream) {
+      _renderer.srcObject = widget.stream;
+    }
+  }
+
+  @override
+  void dispose() {
+    _renderer.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RTCVideoView(_renderer,
+        objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover);
+  }
+}
+
+class _DtmfPad extends StatelessWidget {
+  const _DtmfPad({required this.onTone});
+  final void Function(String) onTone;
+
+  @override
+  Widget build(BuildContext context) {
+    const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'];
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white10,
+        borderRadius: BorderRadius.circular(18),
+      ),
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 10,
+        alignment: WrapAlignment.center,
+        children: keys
+            .map((k) => SizedBox(
+                  width: 56,
+                  height: 48,
+                  child: FilledButton(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: Colors.white12,
+                      padding: EdgeInsets.zero,
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12)),
+                    ),
+                    onPressed: () => onTone(k),
+                    child: Text(k,
+                        style: const TextStyle(
+                            fontSize: 20, color: Colors.white)),
+                  ),
+                ))
+            .toList(),
+      ),
+    );
+  }
+}
+
+class _CallControl extends StatelessWidget {
+  const _CallControl({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.active = false,
+    this.enabled = true,
+  });
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool active;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = !enabled
+        ? Colors.white24
+        : active
+            ? XColors.emerald
+            : Colors.white;
+    return Opacity(
+      opacity: enabled ? 1 : 0.55,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(16),
+        child: SizedBox(
+          width: 72,
+          child: Column(
+            children: [
+              Container(
+                width: 60,
+                height: 60,
+                decoration: BoxDecoration(
+                  color: active
+                      ? XColors.emerald.withValues(alpha: 0.2)
+                      : Colors.white10,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                      color: active
+                          ? XColors.emerald
+                          : Colors.white24),
+                ),
+                child: Icon(icon, color: color, size: 26),
+              ),
+              const SizedBox(height: 5),
+              Text(label,
+                  style: TextStyle(
+                      color: Colors.white.withValues(alpha: 0.8),
+                      fontSize: 11)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RoundAction extends StatelessWidget {
+  const _RoundAction({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.onTap,
+  });
+  final IconData icon;
+  final String label;
+  final Color color;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Material(
+          color: color,
+          shape: const CircleBorder(),
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: onTap,
+            child: SizedBox(
+              width: 68,
+              height: 68,
+              child: Icon(icon, color: Colors.white, size: 30),
+            ),
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(label, style: const TextStyle(color: Colors.white, fontSize: 12)),
+      ],
+    );
+  }
+}

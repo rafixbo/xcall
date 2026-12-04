@@ -1,0 +1,47 @@
+name: xcall
+description: "XCALL - beautiful SIP softphone for Android and Windows."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.9.0
+  flutter: ">=3.35.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # SIP over WebSocket + WebRTC audio/video (Asterisk / FreePBX / FreeSWITCH / 3CX / Kamailio with WSS)
+  sip_ua: ^1.1.0
+  flutter_webrtc: ^1.7.0
+  # Native incoming-call UI (CallKit on iOS, full-screen incoming + ConnectionService on Android).
+  # Mobile-only: every call is guarded by Platform.isAndroid / isIOS so Windows compiles and runs.
+  flutter_callkit_incoming: ^3.1.6
+  permission_handler: ^13.0.2
+  uuid: ^4.6.0
+  # SIP passwords live here (Keychain / Keystore / Windows DPAPI). Never in plain prefs.
+  flutter_secure_storage: ^11.2.0
+  shared_preferences: ^2.5.6
+  # Phone contacts (Android/iOS). On Windows this gracefully falls back to in-app contacts.
+  flutter_contacts: ^2.6.0
+  provider: ^6.1.5+1
+  # Push for incoming calls (client side). Killed-app push ALSO needs a
+  # Firebase project (google-services.json) + a server-side push gateway — see README.
+  # Without Firebase config the app still builds/runs; push shows "Not configured".
+  firebase_core: ^5.2.0
+  firebase_messaging: ^17.1.0
+  # Local notifications: missed calls, voicemail, in-app notification centre.
+  flutter_local_notifications: ^23.0.4
+  # QR account share (non-secret fields only — never the password).
+  qr_flutter: ^4.1.0
+  # In-call mic recording (v1: microphone only, see README + in-app note).
+  record: ^7.2.0
+  path_provider: ^2.1.5
+  collection: ^1.19.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true

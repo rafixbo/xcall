@@ -1,0 +1,1045 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_contacts/flutter_contacts.dart' as phone;
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:record/record.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
+
+import '../models.dart';
+import 'callkit_service.dart';
+import 'push_service.dart';
+import 'sip_service.dart';
+
+const _secure = FlutterSecureStorage();
+const _uuid = Uuid();
+
+/// Central state for XCALL. Owns accounts, settings, recents, messages,
+/// contacts, the SIP engine, CallKit, push and demo mode.
+class AppState extends ChangeNotifier {
+  AppState() {
+    _sip = SipService(SipCallbacks(
+      onRegistration: _onRegistration,
+      onIncomingCall: _onIncomingCall,
+      onCallState: _onCallState,
+      onMessage: _onSipMessage,
+      onMwi: _onMwi,
+      onTransport: (_, __) {},
+    ));
+    _push = PushService(onIncomingPush: _onIncomingPush);
+  }
+
+  late final SipService _sip;
+  late final PushService _push;
+  PushService get push => _push;
+  SipService get sip => _sip;
+
+  bool _ready = false;
+  bool get ready => _ready;
+
+  // ---- settings ------------------------------------------------------------
+  bool darkMode = true;
+  bool demoMode = false;
+  bool dnd = false;
+  bool autoAnswer = false;
+  int autoAnswerDelay = 5;
+  bool ringtoneEnabled = true;
+  bool vibrationEnabled = true;
+  bool speakerDefault = false;
+  bool echoCancellation = true;
+  bool noiseSuppression = true;
+  bool pushEnabled = true;
+  String preferredCodec = 'Opus';
+  String stunServer = 'stun:stun.l.google.com:19302';
+  String turnServer = '';
+  String turnUsername = '';
+  String selectedMicId = '';
+  String selectedSpeakerId = '';
+  List<MediaDeviceInfo> audioDevices = [];
+
+  // ---- accounts ------------------------------------------------------------
+  List<SipAccount> accounts = [];
+  String? activeAccountId;
+  final Map<String, RegState> regStates = {};
+  final Map<String, String> regReasons = {};
+
+  SipAccount? get activeAccount {
+    if (activeAccountId == null) return null;
+    for (final a in accounts) {
+      if (a.id == activeAccountId) return a;
+    }
+    return null;
+  }
+
+  // ---- calls ---------------------------------------------------------------
+  ActiveCall? currentCall;
+  List<ActiveCall> heldCalls = [];
+  Timer? _demoTimer;
+  Timer? _autoAnswerTimer;
+
+  // ---- history / messages / contacts ---------------------------------------
+  List<CallRecord> recents = [];
+  List<ChatThread> threads = [];
+  List<AppNotification> notifications = [];
+  List<LocalContact> localContacts = [];
+  List<phone.Contact> phoneContacts = [];
+  List<String> blockedNumbers = [];
+  List<RecordingEntry> recordings = [];
+
+  // ---- voicemail -----------------------------------------------------------
+  bool voicemailWaiting = false;
+  int voicemailUnread = 0;
+  String? voicemailAccountId;
+
+  int get unreadNotifications =>
+      notifications.where((n) => !n.read).length;
+  int get missedCount => recents
+      .where((r) =>
+          r.direction == CallDirection.missed &&
+          r.time.isAfter(DateTime.now().subtract(const Duration(days: 1))))
+      .length;
+
+  // ---- lifecycle -----------------------------------------------------------
+  Future<void> init() async {
+    await _loadAll();
+    await _push.init();
+    CallKitService.requestPermissions();
+    CallKitService.onEvent.listen(_onCallKitEvent);
+    await _requestMicPermission();
+    if (demoMode) _seedDemoData();
+    // Start every account that wants to register.
+    for (final account in accounts) {
+      if (account.registerOnStartup) {
+        final pw = await _readPassword(account.id);
+        if (pw != null && pw.isNotEmpty) {
+          regStates[account.id] = RegState.registering;
+          unawaited(_sip.startAccount(
+            account,
+            pw,
+            echoCancellation: echoCancellation,
+            noiseSuppression: noiseSuppression,
+          ));
+        } else {
+          regStates[account.id] = RegState.failed;
+          regReasons[account.id] = 'No password saved — edit the account.';
+        }
+      } else {
+        regStates[account.id] = RegState.standby;
+      }
+    }
+    _ready = true;
+    notifyListeners();
+  }
+
+  Future<void> _requestMicPermission() async {
+    try {
+      if (Platform.isAndroid || Platform.isIOS) {
+        await Permission.microphone.request();
+      }
+    } catch (_) {}
+  }
+
+  // ---- persistence ---------------------------------------------------------
+  Future<SharedPreferences> get _prefs async =>
+      SharedPreferences.getInstance();
+
+  Future<void> _loadAll() async {
+    final p = await _prefs;
+    try {
+      final raw = p.getString('xcall_accounts');
+      if (raw != null) {
+        accounts = (jsonDecode(raw) as List)
+            .map((e) => SipAccount.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+      }
+      activeAccountId = p.getString('xcall_active_account') ?? accounts.firstOrNull?.id;
+      final s = p.getString('xcall_settings');
+      if (s != null) _applySettings(Map<String, dynamic>.from(jsonDecode(s) as Map));
+      final r = p.getString('xcall_recents');
+      if (r != null) {
+        recents = (jsonDecode(r) as List)
+            .map((e) => CallRecord.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+      }
+      final t = p.getString('xcall_threads');
+      if (t != null) {
+        threads = (jsonDecode(t) as List)
+            .map((e) => ChatThread.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+      }
+      final n = p.getString('xcall_notifications');
+      if (n != null) {
+        notifications = (jsonDecode(n) as List)
+            .map((e) => AppNotification.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+      }
+      final c = p.getString('xcall_contacts');
+      if (c != null) {
+        localContacts = (jsonDecode(c) as List)
+            .map((e) => LocalContact.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+      }
+      blockedNumbers = p.getStringList('xcall_blocked') ?? [];
+      final rec = p.getString('xcall_recordings');
+      if (rec != null) {
+        recordings = (jsonDecode(rec) as List)
+            .map((e) => RecordingEntry.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+      }
+      voicemailWaiting = p.getBool('xcall_vm_waiting') ?? false;
+      voicemailUnread = p.getInt('xcall_vm_unread') ?? 0;
+    } catch (e) {
+      debugPrint('XCALL load error: $e');
+    }
+  }
+
+  void _applySettings(Map<String, dynamic> s) {
+    darkMode = s['darkMode'] ?? true;
+    demoMode = s['demoMode'] ?? false;
+    dnd = s['dnd'] ?? false;
+    autoAnswer = s['autoAnswer'] ?? false;
+    autoAnswerDelay = s['autoAnswerDelay'] ?? 5;
+    ringtoneEnabled = s['ringtoneEnabled'] ?? true;
+    vibrationEnabled = s['vibrationEnabled'] ?? true;
+    speakerDefault = s['speakerDefault'] ?? false;
+    echoCancellation = s['echoCancellation'] ?? true;
+    noiseSuppression = s['noiseSuppression'] ?? true;
+    pushEnabled = s['pushEnabled'] ?? true;
+    preferredCodec = s['preferredCodec'] ?? 'Opus';
+    stunServer = s['stunServer'] ?? 'stun:stun.l.google.com:19302';
+    turnServer = s['turnServer'] ?? '';
+    turnUsername = s['turnUsername'] ?? '';
+    selectedMicId = s['selectedMicId'] ?? '';
+    selectedSpeakerId = s['selectedSpeakerId'] ?? '';
+  }
+
+  Map<String, dynamic> _settingsJson() => {
+        'darkMode': darkMode,
+        'demoMode': demoMode,
+        'dnd': dnd,
+        'autoAnswer': autoAnswer,
+        'autoAnswerDelay': autoAnswerDelay,
+        'ringtoneEnabled': ringtoneEnabled,
+        'vibrationEnabled': vibrationEnabled,
+        'speakerDefault': speakerDefault,
+        'echoCancellation': echoCancellation,
+        'noiseSuppression': noiseSuppression,
+        'pushEnabled': pushEnabled,
+        'preferredCodec': preferredCodec,
+        'stunServer': stunServer,
+        'turnServer': turnServer,
+        'turnUsername': turnUsername,
+        'selectedMicId': selectedMicId,
+        'selectedSpeakerId': selectedSpeakerId,
+      };
+
+  Future<void> _saveAll() async {
+    final p = await _prefs;
+    await p.setString(
+        'xcall_accounts', jsonEncode(accounts.map((a) => a.toJson()).toList()));
+    if (activeAccountId != null) {
+      await p.setString('xcall_active_account', activeAccountId!);
+    }
+    await p.setString('xcall_settings', jsonEncode(_settingsJson()));
+    await p.setString(
+        'xcall_recents', jsonEncode(recents.map((r) => r.toJson()).toList()));
+    await p.setString(
+        'xcall_threads', jsonEncode(threads.map((t) => t.toJson()).toList()));
+    await p.setString('xcall_notifications',
+        jsonEncode(notifications.map((n) => n.toJson()).toList()));
+    await p.setString('xcall_contacts',
+        jsonEncode(localContacts.map((c) => c.toJson()).toList()));
+    await p.setStringList('xcall_blocked', blockedNumbers);
+    await p.setString('xcall_recordings',
+        jsonEncode(recordings.map((r) => r.toJson()).toList()));
+    await p.setBool('xcall_vm_waiting', voicemailWaiting);
+    await p.setInt('xcall_vm_unread', voicemailUnread);
+  }
+
+  Future<void> saveSettings() async {
+    await _saveAll();
+    notifyListeners();
+  }
+
+  Future<String?> _readPassword(String accountId) async {
+    try {
+      return await _secure.read(key: 'xcall_pw_$accountId');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _writePassword(String accountId, String password) async {
+    try {
+      if (password.isEmpty) {
+        await _secure.delete(key: 'xcall_pw_$accountId');
+      } else {
+        await _secure.write(key: 'xcall_pw_$accountId', value: password);
+      }
+    } catch (_) {}
+  }
+
+  // ---- accounts ------------------------------------------------------------
+  Future<void> addOrUpdateAccount(SipAccount account, String password) async {
+    final idx = accounts.indexWhere((a) => a.id == account.id);
+    if (idx >= 0) {
+      accounts[idx] = account;
+    } else {
+      accounts.add(account);
+    }
+    activeAccountId ??= account.id;
+    await _writePassword(account.id, password);
+    await _saveAll();
+    if (account.registerOnStartup) {
+      regStates[account.id] = RegState.registering;
+      notifyListeners();
+      await _sip.startAccount(account, password,
+          echoCancellation: echoCancellation,
+          noiseSuppression: noiseSuppression);
+    }
+    notifyListeners();
+  }
+
+  /// Update account fields WITHOUT touching the stored password
+  /// (used by the forwarding dialog and by account edits where the
+  /// password field was left blank). Re-registers with the stored password.
+  Future<void> addOrUpdateAccountKeepPassword(SipAccount account) async {
+    final idx = accounts.indexWhere((a) => a.id == account.id);
+    if (idx >= 0) {
+      accounts[idx] = account;
+    } else {
+      accounts.add(account);
+    }
+    activeAccountId ??= account.id;
+    await _saveAll();
+    if (account.registerOnStartup) {
+      final pw = await _readPassword(account.id);
+      if (pw != null && pw.isNotEmpty) {
+        regStates[account.id] = RegState.registering;
+        notifyListeners();
+        await _sip.startAccount(account, pw,
+            echoCancellation: echoCancellation,
+            noiseSuppression: noiseSuppression);
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<void> deleteAccount(String accountId) async {
+    await _sip.stopAccount(accountId);
+    accounts.removeWhere((a) => a.id == accountId);
+    await _writePassword(accountId, '');
+    regStates.remove(accountId);
+    regReasons.remove(accountId);
+    if (activeAccountId == accountId) {
+      activeAccountId = accounts.firstOrNull?.id;
+    }
+    await _saveAll();
+    notifyListeners();
+  }
+
+  Future<void> setActiveAccount(String accountId) async {
+    activeAccountId = accountId;
+    await _saveAll();
+    notifyListeners();
+  }
+
+  Future<void> reregisterAccount(String accountId) async {
+    final account = accounts.firstWhere((a) => a.id == accountId);
+    final pw = await _readPassword(accountId);
+    if (pw == null || pw.isEmpty) {
+      regStates[accountId] = RegState.failed;
+      regReasons[accountId] = 'No password saved — edit the account.';
+      notifyListeners();
+      return;
+    }
+    regStates[accountId] = RegState.registering;
+    notifyListeners();
+    await _sip.startAccount(account, pw,
+        echoCancellation: echoCancellation,
+        noiseSuppression: noiseSuppression);
+  }
+
+  Future<void> unregisterAccount(String accountId) async {
+    await _sip.stopAccount(accountId);
+    regStates[accountId] = RegState.unregistered;
+    regReasons[accountId] = '';
+    notifyListeners();
+  }
+
+  // ---- SIP callbacks -------------------------------------------------------
+  void _onRegistration(String accountId, RegState state, String reason) {
+    regStates[accountId] = state;
+    regReasons[accountId] = reason;
+    notifyListeners();
+  }
+
+  void _onIncomingCall(ActiveCall call) {
+    if (blockedNumbers.contains(call.remoteNumber)) {
+      _sip.hangupCall(call);
+      _addRecent(call, CallDirection.missed, note: 'Blocked');
+      _notify('Blocked call', 'Blocked incoming call from ${call.displayName}');
+      return;
+    }
+    if (dnd) {
+      _sip.hangupCall(call);
+      _addRecent(call, CallDirection.missed, note: 'Do Not Disturb');
+      _notify('Missed call', 'Missed call from ${call.displayName} (DND on)');
+      unawaited(_push.showMissedCall(call.displayName));
+      return;
+    }
+    currentCall = call;
+    if (vibrationEnabled) {
+      try {
+        HapticFeedback.vibrate();
+      } catch (_) {}
+    }
+    unawaited(CallKitService.showIncoming(
+      id: call.callKitId ?? call.id,
+      name: call.displayName,
+      handle: call.remoteNumber,
+    ));
+    notifyListeners();
+    if (autoAnswer) {
+      _autoAnswerTimer?.cancel();
+      _autoAnswerTimer = Timer(Duration(seconds: autoAnswerDelay), () {
+        if (currentCall == call) answerCurrent();
+      });
+    }
+  }
+
+  void _onCallState(ActiveCall call) {
+    if (call.state == ActiveCallState.connected && currentCall?.id == call.id) {
+      if (call.callKitId != null) {
+        unawaited(CallKitService.setConnected(call.callKitId!));
+      }
+      if (speakerDefault && !call.speaker) {
+        _sip.setSpeaker(call, true);
+      }
+    }
+    if (call.state == ActiveCallState.ended ||
+        call.state == ActiveCallState.failed) {
+      if (currentCall?.id == call.id) {
+        final wasIncoming = call.direction == CallDirection.incoming;
+        final wasConnected = call.connectedAt != null;
+        final dir = wasIncoming
+            ? (wasConnected ? CallDirection.incoming : CallDirection.missed)
+            : CallDirection.outgoing;
+        _addRecent(call, dir);
+        if (wasIncoming && !wasConnected) {
+          _notify('Missed call', 'Missed call from ${call.displayName}');
+          unawaited(_push.showMissedCall(call.displayName));
+        }
+        if (call.callKitId != null) {
+          unawaited(CallKitService.endCall(call.callKitId!));
+        }
+        if (call.recording) unawaited(stopRecording(call));
+        currentCall = heldCalls.isEmpty ? null : heldCalls.removeLast();
+      } else {
+        heldCalls.removeWhere((c) => c.id == call.id);
+      }
+    }
+    if (currentCall?.id != call.id &&
+        call.state != ActiveCallState.ended &&
+        call.state != ActiveCallState.failed) {
+      // A second (held / add-call) leg.
+      if (!heldCalls.any((c) => c.id == call.id)) heldCalls.add(call);
+    }
+    notifyListeners();
+  }
+
+  void _onSipMessage(String accountId, String from, String body) {
+    if (body.isEmpty) return;
+    _receiveMessage(from, body);
+  }
+
+  void _onMwi(String accountId, bool hasVoicemail, int unread) {
+    voicemailWaiting = hasVoicemail;
+    voicemailUnread = unread;
+    voicemailAccountId = accountId;
+    if (hasVoicemail) {
+      _notify('Voicemail', unread > 0
+          ? 'You have $unread new voicemail message(s)'
+          : 'You have new voicemail');
+    }
+    unawaited(_saveAll());
+    notifyListeners();
+  }
+
+  void _onCallKitEvent(event) {
+    if (event == null) return;
+    final type = event.runtimeType.toString();
+    final id = _callKitIdOf(event);
+    if (type.contains('Accept')) {
+      if (currentCall != null) answerCurrent();
+    } else if (type.contains('Decline') || type.contains('Ended')) {
+      if (currentCall != null) declineCurrent();
+    } else if (type.contains('Timeout')) {
+      if (currentCall != null &&
+          currentCall!.direction == CallDirection.incoming &&
+          currentCall!.connectedAt == null) {
+        declineCurrent();
+      }
+    }
+    if (id != null && currentCall?.callKitId == id) {
+      // handled above via type checks
+    }
+  }
+
+  String? _callKitIdOf(dynamic event) {
+    try {
+      return event.callKitParams?.id as String?;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _onIncomingPush(String name, String number, String callId) {
+    if (!pushEnabled) return;
+    // A real FCM push for a SIP call arrives before the SIP INVITE (the
+    // gateway sends it). We show the CallKit/in-app screen immediately;
+    // the SIP leg joins when the INVITE lands. In demo / test mode there
+    // is no SIP leg, so we simulate the whole call.
+    final demo = _sip.createDemoIncoming(name, number);
+    currentCall = demo;
+    unawaited(CallKitService.showIncoming(
+      id: demo.callKitId ?? demo.id,
+      name: name,
+      handle: number,
+    ));
+    _notify('Incoming call (push)', '$name is calling via push');
+    notifyListeners();
+  }
+
+  // ---- outgoing / in-call actions ------------------------------------------
+  /// Returns an error string when the call cannot be placed, else null.
+  Future<String?> dial(String number, {bool video = false}) async {
+    final target = number.trim();
+    if (target.isEmpty) return 'Enter a number first.';
+    if (demoMode && accounts.isEmpty) {
+      final out = ActiveCall(
+        id: 'demo-out-${_uuid.v4()}',
+        remoteNumber: target,
+        remoteName: _nameFor(target),
+        direction: CallDirection.outgoing,
+        accountId: null,
+        isDemo: true,
+        isVideo: video,
+      );
+      currentCall = out;
+      notifyListeners();
+      Timer(const Duration(seconds: 2), () {
+        if (currentCall == out) {
+          out.state = ActiveCallState.connected;
+          out.connectedAt = DateTime.now();
+          notifyListeners();
+        }
+      });
+      return null;
+    }
+    final account = activeAccount ?? accounts.firstOrNull;
+    if (account == null) return 'Add a SIP account first (Settings → Accounts).';
+    if (regStates[account.id] != RegState.registered) {
+      return 'Account ${account.username} is not registered (${regStates[account.id]?.label ?? 'unknown'}). Check Settings → Accounts.';
+    }
+    final call = await _sip.makeCall(account.id, target, video: video);
+    if (call == null) return 'Could not place the call — not connected to the server.';
+    currentCall = call;
+    unawaited(CallKitService.showOutgoing(
+      id: call.callKitId ?? call.id,
+      name: _nameFor(target) ?? target,
+      handle: target,
+    ));
+    notifyListeners();
+    return null;
+  }
+
+  Future<void> answerCurrent() async {
+    final call = currentCall;
+    if (call == null) return;
+    _autoAnswerTimer?.cancel();
+    await _sip.answerCall(call);
+    if (call.isDemo) {
+      call.state = ActiveCallState.connected;
+      call.connectedAt = DateTime.now();
+    }
+    notifyListeners();
+  }
+
+  Future<void> declineCurrent() async {
+    final call = currentCall;
+    if (call == null) return;
+    _autoAnswerTimer?.cancel();
+    // For demo calls the SIP callback records the missed call + notifies.
+    await _sip.hangupCall(call);
+    notifyListeners();
+  }
+
+  Future<void> endCurrent() async {
+    final call = currentCall;
+    if (call == null) return;
+    // For demo calls the SIP callback records the recent + restores a held call.
+    await _sip.hangupCall(call);
+    notifyListeners();
+  }
+
+  void toggleMute() {
+    final call = currentCall;
+    if (call == null) return;
+    _sip.muteCall(call, !call.muted);
+    notifyListeners();
+  }
+
+  void toggleHold() {
+    final call = currentCall;
+    if (call == null) return;
+    _sip.holdCall(call, !call.held);
+    notifyListeners();
+  }
+
+  void toggleSpeaker() {
+    final call = currentCall;
+    if (call == null) return;
+    _sip.setSpeaker(call, !call.speaker);
+    notifyListeners();
+  }
+
+  void sendDtmf(String tone) {
+    final call = currentCall;
+    if (call == null) return;
+    _sip.sendDtmf(call, tone);
+  }
+
+  Future<String?> blindTransfer(String target) async {
+    final call = currentCall;
+    if (call == null) return 'No active call.';
+    if (call.isDemo) return 'Transfer needs a real SIP call (demo call).';
+    _sip.blindTransfer(call, target);
+    return null;
+  }
+
+  /// Attended transfer: hold the current call, call the target, then
+  /// transfer the first call to the second party.
+  Future<String?> startAttendedTransfer(String target) async {
+    final call = currentCall;
+    if (call == null) return 'No active call.';
+    if (call.isDemo) return 'Transfer needs a real SIP call (demo call).';
+    _sip.holdCall(call, true);
+    final err = await dial(target);
+    return err;
+  }
+
+  Future<String?> completeAttendedTransfer() async {
+    if (heldCalls.isEmpty || currentCall == null) {
+      return 'No held call to transfer.';
+    }
+    final first = heldCalls.first;
+    _sip.blindTransfer(first, currentCall!.remoteNumber);
+    return null;
+  }
+
+  /// Add a second call (call waiting): hold the current one, dial the new.
+  Future<String?> addCall(String target) async {
+    final call = currentCall;
+    if (call == null) return 'No active call.';
+    if (call.isDemo) return 'Add call needs a real SIP call (demo call).';
+    _sip.holdCall(call, true);
+    heldCalls.add(call);
+    final err = await dial(target);
+    if (err != null) {
+      heldCalls.remove(call);
+      _sip.holdCall(call, false);
+    }
+    return err;
+  }
+
+  void swapCalls() {
+    if (heldCalls.isEmpty || currentCall == null) return;
+    final other = heldCalls.removeLast();
+    _sip.holdCall(currentCall!, true);
+    heldCalls.add(currentCall!);
+    currentCall = other;
+    _sip.holdCall(other, false);
+    notifyListeners();
+  }
+
+  // ---- recording (microphone only in v1 — see README) -----------------------
+  final AudioRecorder _recorder = AudioRecorder();
+
+  Future<String?> toggleRecording() async {
+    final call = currentCall;
+    if (call == null) return 'No active call.';
+    if (call.recording) {
+      await stopRecording(call);
+      return null;
+    }
+    try {
+      final ok = await _recorder.hasPermission();
+      if (!ok) return 'Microphone permission denied — recording unavailable.';
+      final dir = await getApplicationDocumentsDirectory();
+      final path =
+          '${dir.path}/xcall_rec_${DateTime.now().millisecondsSinceEpoch}.m4a';
+      await _recorder.start(
+        const RecordConfig(encoder: AudioEncoder.aacLc, numChannels: 1),
+        path: path,
+      );
+      call.recording = true;
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return 'Recording failed to start: $e';
+    }
+  }
+
+  Future<void> stopRecording([ActiveCall? forCall]) async {
+    final call = forCall ?? currentCall;
+    try {
+      final path = await _recorder.stop();
+      if (path != null && call != null) {
+        recordings.insert(
+            0, RecordingEntry(path: path, time: DateTime.now(), peer: call.displayName));
+        call.recording = false;
+        await _saveAll();
+      }
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  // ---- recents ---------------------------------------------------------------
+  void _addRecent(ActiveCall call, CallDirection dir, {String? note}) {
+    recents.insert(
+      0,
+      CallRecord(
+        number: call.remoteNumber,
+        name: call.displayName == call.remoteNumber ? null : call.displayName,
+        direction: dir,
+        time: DateTime.now(),
+        durationSeconds: call.durationSeconds,
+        accountId: call.accountId,
+        note: note,
+      ),
+    );
+    if (recents.length > 500) recents = recents.sublist(0, 500);
+    unawaited(_saveAll());
+  }
+
+  Future<void> deleteRecent(String id) async {
+    recents.removeWhere((r) => r.id == id);
+    await _saveAll();
+    notifyListeners();
+  }
+
+  Future<void> clearRecents() async {
+    recents.clear();
+    await _saveAll();
+    notifyListeners();
+  }
+
+  Future<String> exportHistory() async {
+    final buf = StringBuffer('time,direction,number,name,duration_seconds,account\n');
+    for (final r in recents) {
+      buf.writeln(
+          '${r.time.toIso8601String()},${r.direction.name},"${r.number}","${r.name ?? ''}",${r.durationSeconds},${r.accountId ?? ''}');
+    }
+    final dir = await getApplicationDocumentsDirectory();
+    final file = File('${dir.path}/xcall_call_history.csv');
+    await file.writeAsString(buf.toString());
+    return file.path;
+  }
+
+  // ---- messaging (SIP MESSAGE) ----------------------------------------------
+  ChatThread _threadFor(String peer) {
+    for (final t in threads) {
+      if (t.peer == peer) return t;
+    }
+    final t = ChatThread(peer: peer, peerName: _nameFor(peer));
+    threads.insert(0, t);
+    return t;
+  }
+
+  void _receiveMessage(String from, String body) {
+    final thread = _threadFor(from);
+    thread.messages.add(ChatMsg(body: body, outgoing: false, time: DateTime.now()));
+    thread.unread++;
+    _notify('Message from ${_nameFor(from) ?? from}', body);
+    unawaited(_saveAll());
+    notifyListeners();
+  }
+
+  Future<String?> sendMessage(String peer, String body) async {
+    final thread = _threadFor(peer);
+    final msg = ChatMsg(
+        body: body, outgoing: true, time: DateTime.now(), status: MsgStatus.sending);
+    thread.messages.add(msg);
+    notifyListeners();
+    final account = activeAccount ?? accounts.firstOrNull;
+    if (account == null || regStates[account.id] != RegState.registered) {
+      msg.status = MsgStatus.failed;
+      await _saveAll();
+      notifyListeners();
+      return 'No registered SIP account — message saved as failed. SIP MESSAGE needs a server that supports it.';
+    }
+    final ok = await _sip.sendSipMessage(account.id, peer, body);
+    msg.status = ok ? MsgStatus.sent : MsgStatus.failed;
+    await _saveAll();
+    notifyListeners();
+    return ok
+        ? null
+        : 'Server did not accept the SIP MESSAGE. Your provider may not support SIP MESSAGE.';
+  }
+
+  void markThreadRead(String threadId) {
+    for (final t in threads) {
+      if (t.id == threadId) t.unread = 0;
+    }
+    unawaited(_saveAll());
+    notifyListeners();
+  }
+
+  int get unreadMessages =>
+      threads.fold<int>(0, (sum, t) => sum + t.unread);
+
+  // ---- voicemail ---------------------------------------------------------------
+  Future<String?> dialVoicemail() async {
+    final account = activeAccount ?? accounts.firstOrNull;
+    if (account == null) return 'Add a SIP account first.';
+    final vm = account.voicemailNumber.trim();
+    if (vm.isEmpty) {
+      return 'No voicemail number set for this account. Set it in Settings → Accounts → edit.';
+    }
+    return dial(vm);
+  }
+
+  void clearVoicemailFlag() {
+    voicemailWaiting = false;
+    voicemailUnread = 0;
+    unawaited(_saveAll());
+    notifyListeners();
+  }
+
+  // ---- contacts / favorites / blocking -----------------------------------------
+  String? _nameFor(String number) {
+    final clean = number.replaceAll(RegExp(r'[^0-9+]'), '');
+    for (final c in localContacts) {
+      if (c.number.replaceAll(RegExp(r'[^0-9+]'), '') == clean) return c.name;
+    }
+    for (final c in phoneContacts) {
+      final phones = c.phones.map((p) => p.number.replaceAll(RegExp(r'[^0-9+]'), ''));
+      if (phones.contains(clean)) return c.displayName;
+    }
+    return null;
+  }
+
+  Future<void> loadPhoneContacts() async {
+    try {
+      if (!(Platform.isAndroid || Platform.isIOS)) return;
+      final status = await Permission.contacts.request();
+      if (!status.isGranted) return;
+      phoneContacts = await phone.FlutterContacts.getAll(
+        properties: {phone.ContactProperty.name, phone.ContactProperty.phone},
+      );
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> addLocalContact(String name, String number) async {
+    localContacts.add(LocalContact(name: name, number: number));
+    await _saveAll();
+    notifyListeners();
+  }
+
+  Future<void> toggleFavorite(String contactId) async {
+    for (final c in localContacts) {
+      if (c.id == contactId) c.favorite = !c.favorite;
+    }
+    await _saveAll();
+    notifyListeners();
+  }
+
+  Future<void> deleteLocalContact(String contactId) async {
+    localContacts.removeWhere((c) => c.id == contactId);
+    await _saveAll();
+    notifyListeners();
+  }
+
+  Future<void> blockNumber(String number) async {
+    if (!blockedNumbers.contains(number)) blockedNumbers.add(number);
+    await _saveAll();
+    notifyListeners();
+  }
+
+  Future<void> unblockNumber(String number) async {
+    blockedNumbers.remove(number);
+    await _saveAll();
+    notifyListeners();
+  }
+
+  // ---- notifications centre ------------------------------------------------------
+  void _notify(String title, String body, {String kind = 'info'}) {
+    notifications.insert(
+        0, AppNotification(title: title, body: body, time: DateTime.now(), kind: kind));
+    if (notifications.length > 200) {
+      notifications = notifications.sublist(0, 200);
+    }
+    unawaited(_saveAll());
+  }
+
+  Future<void> markAllNotificationsRead() async {
+    for (final n in notifications) {
+      n.read = true;
+    }
+    await _saveAll();
+    notifyListeners();
+  }
+
+  Future<void> clearNotifications() async {
+    notifications.clear();
+    await _saveAll();
+    notifyListeners();
+  }
+
+  // ---- audio devices (Windows mic/speaker picker) --------------------------------
+  Future<void> refreshAudioDevices() async {
+    try {
+      audioDevices = await navigator.mediaDevices.enumerateDevices();
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  // ---- demo mode -------------------------------------------------------------------
+  void setDemoMode(bool on) {
+    demoMode = on;
+    _demoTimer?.cancel();
+    if (on) {
+      _seedDemoData();
+      _demoTimer = Timer(const Duration(seconds: 5), () {
+        if (demoMode && currentCall == null) demoIncomingCall();
+      });
+    }
+    unawaited(_saveAll());
+    notifyListeners();
+  }
+
+  void _seedDemoData() {
+    if (localContacts.isEmpty) {
+      localContacts = [
+        LocalContact(name: 'Sarah Ahmed', number: '+880 1711-234567', favorite: true),
+        LocalContact(name: 'Tanvir Hasan', number: '+880 1812-345678', favorite: true),
+        LocalContact(name: 'Rafi Office', number: '1001', favorite: false),
+        LocalContact(name: 'Support Desk', number: '2002', favorite: false),
+      ];
+    }
+    if (recents.isEmpty) {
+      final now = DateTime.now();
+      recents = [
+        CallRecord(number: '+880 1711-234567', name: 'Sarah Ahmed', direction: CallDirection.incoming, time: now.subtract(const Duration(minutes: 12)), durationSeconds: 184),
+        CallRecord(number: '1001', name: "Rafi Office", direction: CallDirection.outgoing, time: now.subtract(const Duration(hours: 2)), durationSeconds: 62),
+        CallRecord(number: '+880 1812-345678', name: 'Tanvir Hasan', direction: CallDirection.missed, time: now.subtract(const Duration(hours: 5))),
+        CallRecord(number: '2002', name: 'Support Desk', direction: CallDirection.outgoing, time: now.subtract(const Duration(days: 1)), durationSeconds: 301),
+      ];
+    }
+    if (threads.isEmpty) {
+      threads = [
+        ChatThread(peer: '+880 1711-234567', peerName: 'Sarah Ahmed', messages: [
+          ChatMsg(body: 'Hi! Are we still on for the call at 5?', outgoing: false, time: DateTime.now().subtract(const Duration(minutes: 40))),
+          ChatMsg(body: 'Yes, I will call you from XCALL.', outgoing: true, time: DateTime.now().subtract(const Duration(minutes: 38))),
+        ]),
+      ];
+    }
+    unawaited(_saveAll());
+  }
+
+  void demoIncomingCall() {
+    if (currentCall != null) return;
+    final call = _sip.createDemoIncoming('Sarah Ahmed', '+880 1711-234567');
+    currentCall = call;
+    unawaited(CallKitService.showIncoming(
+      id: call.callKitId ?? call.id,
+      name: call.displayName,
+      handle: call.remoteNumber,
+    ));
+    notifyListeners();
+  }
+
+  void demoIncomingSms() {
+    _receiveMessage('+880 1711-234567',
+        'Demo SMS: this is how an incoming SIP MESSAGE looks in XCALL.');
+  }
+
+  void demoPushCall() {
+    _push.simulatePushIncoming();
+  }
+
+  // ---- backup / export / QR ----------------------------------------------------------
+  /// Accounts + settings + contacts + recents as JSON. Passwords are NEVER
+  /// included — after import, each account needs its password re-entered.
+  String exportBackupJson() {
+    return const JsonEncoder.withIndent('  ').convert({
+      'app': 'XCALL',
+      'version': 1,
+      'exportedAt': DateTime.now().toIso8601String(),
+      'note': 'Passwords are NOT included in this backup.',
+      'accounts': accounts.map((a) => a.toJson()).toList(),
+      'settings': _settingsJson(),
+      'contacts': localContacts.map((c) => c.toJson()).toList(),
+      'blocked': blockedNumbers,
+    });
+  }
+
+  String accountQrJson(SipAccount a) {
+    // Non-secret fields only — never the password.
+    return jsonEncode({
+      'app': 'XCALL',
+      'displayName': a.displayName,
+      'username': a.username,
+      'domain': a.domain,
+      'port': a.port,
+      'wsUrl': a.effectiveWsUrl,
+      'transport': a.transport,
+      'stunServer': a.stunServer,
+    });
+  }
+
+  Future<String?> importBackupJson(String raw) async {
+    try {
+      final data = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+      final list = (data['accounts'] as List?) ?? [];
+      for (final item in list) {
+        final acc = SipAccount.fromJson(Map<String, dynamic>.from(item as Map));
+        final idx = accounts.indexWhere((a) => a.id == acc.id);
+        if (idx >= 0) {
+          accounts[idx] = acc;
+        } else {
+          accounts.add(acc);
+        }
+      }
+      if (data['settings'] is Map) {
+        _applySettings(Map<String, dynamic>.from(data['settings'] as Map));
+      }
+      if (data['contacts'] is List) {
+        for (final item in data['contacts'] as List) {
+          final c = LocalContact.fromJson(Map<String, dynamic>.from(item as Map));
+          if (!localContacts.any((e) => e.number == c.number)) {
+            localContacts.add(c);
+          }
+        }
+      }
+      if (data['blocked'] is List) {
+        blockedNumbers = (data['blocked'] as List).map((e) => '$e').toList();
+      }
+      activeAccountId ??= accounts.firstOrNull?.id;
+      await _saveAll();
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return 'Could not read this backup: $e';
+    }
+  }
+}

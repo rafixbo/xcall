@@ -41,6 +41,15 @@ apply_standard_settings(${PLUGIN_NAME})
 set_target_properties(${PLUGIN_NAME} PROPERTIES
   CXX_VISIBILITY_PRESET hidden)
 target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
+# WIN32_LEAN_AND_MEAN: windows.h must NOT pull in winsock.h — liblinphone
+# (via belle-sip) includes winsock2.h, and the two clash (struct
+# redefinitions: sockaddr, fd_set, ...). Without this, the plugin fails to
+# compile with C2011/C2220 in ws2def.h/winsock2.h.
+# NOMINMAX: keep std::min/std::max usable (windows.h macros otherwise win).
+target_compile_definitions(${PLUGIN_NAME} PRIVATE
+  WIN32_LEAN_AND_MEAN
+  NOMINMAX
+)
 
 # Source include directories and library dependencies. Add any plugin-specific
 # dependencies here.

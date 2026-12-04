@@ -28,6 +28,7 @@ class WindowsLinphoneBackend {
   String? _activeAccountId;
   SipAccount? _activeAccount;
   RegState _lastRegState = RegState.unknown;
+  final Set<String> _startingAccounts = {};
 
   final Map<String, ActiveCall> _byId = {};
   ActiveCall? _outgoingProvisional;
@@ -49,15 +50,43 @@ class WindowsLinphoneBackend {
           'The Windows Linphone engine is only available on Windows.');
       return;
     }
-    if (_activeAccountId != null && _activeAccountId != account.id) {
+    // One (re)registration at a time per account.
+    if (!_startingAccounts.add(account.id)) return;
+    try {
+      await _startAccountInner(account, password);
+    } finally {
+      _startingAccounts.remove(account.id);
+    }
+  }
+
+  Future<void> _startAccountInner(
+      SipAccount account, String password) async {
+    // Clean restart: stop any previous native session first (the same
+    // account too — a failed core must not be re-used for a Retry),
+    // unless a native call is live, in which case re-register in place.
+    if (_activeAccountId != null &&
+        _byId.isEmpty &&
+        _outgoingProvisional == null) {
       await stopAccount(_activeAccountId!);
     }
     _activeAccountId = account.id;
     _activeAccount = account;
     _lastRegState = RegState.registering;
-    _regTimer?.cancel();
     _cb.onRegistration(account.id, RegState.registering,
         'Connecting to ${account.attemptedEndpoint}…');
+    // Arm the 15 s timeout BEFORE any await that could hang
+    // (ensureInitialized / register). Without this, a hanging native
+    // call left the UI on "Registering…" forever.
+    _regTimer?.cancel();
+    _regTimer = Timer(const Duration(seconds: 15), () {
+      if (_activeAccountId == account.id &&
+          _lastRegState == RegState.registering) {
+        _cb.onRegistration(account.id, RegState.failed,
+            'No registration response from ${account.attemptedEndpoint} in 15s. '
+            'A wrong password usually answers 401 quickly — silence usually means '
+            'the wrong host/port, or UDP is blocked on this network.');
+      }
+    });
     try {
       await XCallLinphone.ensureInitialized();
       await XCallLinphone.register(
@@ -77,16 +106,6 @@ class WindowsLinphoneBackend {
           'Windows Linphone engine failed to start: $e');
       return;
     }
-    // 15 s timeout, same as the other engines.
-    _regTimer = Timer(const Duration(seconds: 15), () {
-      if (_activeAccountId == account.id &&
-          _lastRegState == RegState.registering) {
-        _cb.onRegistration(account.id, RegState.failed,
-            'No registration response from ${account.attemptedEndpoint} in 15s. '
-            'A wrong password usually answers 401 quickly — silence usually means '
-            'the wrong host/port, or UDP is blocked on this network.');
-      }
-    });
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
       unawaited(_pollEvents());

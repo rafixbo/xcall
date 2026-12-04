@@ -2,6 +2,15 @@ import 'package:uuid/uuid.dart';
 
 const _uuid = Uuid();
 
+// Defensive JSON parsing: backups can be hand-edited or come from an older
+// build, so a `port` written as 5060.0 or "5060" must not crash the load.
+// Each helper falls back to the default instead of throwing.
+int _asInt(dynamic v, int fallback) =>
+    v is num ? v.toInt() : int.tryParse('$v') ?? fallback;
+bool _asBool(dynamic v, bool fallback) => v is bool ? v : fallback;
+String _asString(dynamic v, String fallback) =>
+    v == null ? fallback : '$v';
+
 /// One SIP account. The password is NEVER stored in this object or in
 /// SharedPreferences — it lives in flutter_secure_storage under `xcall_pw_<id>`.
 class SipAccount {
@@ -80,8 +89,14 @@ class SipAccount {
 
   String get effectiveWsUrl {
     if (wsUrl.trim().isNotEmpty) return wsUrl.trim();
-    return 'wss://$domain:8089/ws';
+    // Honour an explicit server host: a WSS account pointed at a
+    // different SIP host must try that host, not the domain.
+    return 'wss://${effectiveHost.trim()}:8089/ws';
   }
+
+  /// True when [transport] is one of the values the UI offers.
+  static bool isKnownTransport(String t) =>
+      t == 'WSS' || t == 'UDP' || t == 'TCP' || t == 'TLS';
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -106,23 +121,25 @@ class SipAccount {
 
   factory SipAccount.fromJson(Map<String, dynamic> j) => SipAccount(
         id: j['id'] as String?,
-        displayName: (j['displayName'] ?? '') as String,
-        username: (j['username'] ?? '') as String,
-        domain: (j['domain'] ?? '') as String,
-        port: (j['port'] ?? 5060) as int,
-        serverHost: (j['serverHost'] ?? '') as String,
-        wsUrl: (j['wsUrl'] ?? '') as String,
-        transport: (j['transport'] ?? 'WSS') as String,
-        stunServer: (j['stunServer'] ?? 'stun:stun.l.google.com:19302') as String,
-        turnServer: (j['turnServer'] ?? '') as String,
-        turnUsername: (j['turnUsername'] ?? '') as String,
-        registerOnStartup: (j['registerOnStartup'] ?? true) as bool,
-        outboundProxy: (j['outboundProxy'] ?? '') as String,
-        ringtone: (j['ringtone'] ?? 'Default') as String,
-        callForwardUnconditional: (j['callForwardUnconditional'] ?? '') as String,
-        callForwardBusy: (j['callForwardBusy'] ?? '') as String,
-        callForwardNoAnswer: (j['callForwardNoAnswer'] ?? '') as String,
-        voicemailNumber: (j['voicemailNumber'] ?? '') as String,
+        displayName: _asString(j['displayName'], ''),
+        username: _asString(j['username'], ''),
+        domain: _asString(j['domain'], ''),
+        port: _asInt(j['port'], 5060),
+        serverHost: _asString(j['serverHost'], ''),
+        wsUrl: _asString(j['wsUrl'], ''),
+        transport: isKnownTransport(_asString(j['transport'], 'WSS'))
+            ? _asString(j['transport'], 'WSS')
+            : 'WSS',
+        stunServer: _asString(j['stunServer'], 'stun:stun.l.google.com:19302'),
+        turnServer: _asString(j['turnServer'], ''),
+        turnUsername: _asString(j['turnUsername'], ''),
+        registerOnStartup: _asBool(j['registerOnStartup'], true),
+        outboundProxy: _asString(j['outboundProxy'], ''),
+        ringtone: _asString(j['ringtone'], 'Default'),
+        callForwardUnconditional: _asString(j['callForwardUnconditional'], ''),
+        callForwardBusy: _asString(j['callForwardBusy'], ''),
+        callForwardNoAnswer: _asString(j['callForwardNoAnswer'], ''),
+        voicemailNumber: _asString(j['voicemailNumber'], ''),
       );
 
   SipAccount copy() => SipAccount.fromJson(toJson());
@@ -198,14 +215,14 @@ class CallRecord {
 
   factory CallRecord.fromJson(Map<String, dynamic> j) => CallRecord(
         id: j['id'] as String?,
-        number: (j['number'] ?? '') as String,
+        number: _asString(j['number'], ''),
         name: j['name'] as String?,
         direction: CallDirection.values.firstWhere(
           (d) => d.name == (j['direction'] ?? 'missed'),
           orElse: () => CallDirection.missed,
         ),
-        time: DateTime.tryParse((j['time'] ?? '') as String) ?? DateTime.now(),
-        durationSeconds: (j['durationSeconds'] ?? 0) as int,
+        time: DateTime.tryParse(_asString(j['time'], '')) ?? DateTime.now(),
+        durationSeconds: _asInt(j['durationSeconds'], 0),
         accountId: j['accountId'] as String?,
         note: j['note'] as String?,
       );
@@ -238,9 +255,9 @@ class ChatThread {
 
   factory ChatThread.fromJson(Map<String, dynamic> j) => ChatThread(
         id: j['id'] as String?,
-        peer: (j['peer'] ?? '') as String,
+        peer: _asString(j['peer'], ''),
         peerName: j['peerName'] as String?,
-        unread: (j['unread'] ?? 0) as int,
+        unread: _asInt(j['unread'], 0),
         messages: ((j['messages'] ?? []) as List)
             .map((m) => ChatMsg.fromJson(Map<String, dynamic>.from(m as Map)))
             .toList(),
@@ -274,9 +291,9 @@ class ChatMsg {
 
   factory ChatMsg.fromJson(Map<String, dynamic> j) => ChatMsg(
         id: j['id'] as String?,
-        body: (j['body'] ?? '') as String,
-        outgoing: (j['outgoing'] ?? false) as bool,
-        time: DateTime.tryParse((j['time'] ?? '') as String) ?? DateTime.now(),
+        body: _asString(j['body'], ''),
+        outgoing: _asBool(j['outgoing'], false),
+        time: DateTime.tryParse(_asString(j['time'], '')) ?? DateTime.now(),
         status: MsgStatus.values.firstWhere(
           (s) => s.name == (j['status'] ?? 'sent'),
           orElse: () => MsgStatus.sent,
@@ -310,13 +327,14 @@ class AppNotification {
         'read': read,
       };
 
-  factory AppNotification.fromJson(Map<String, dynamic> j) => AppNotification(
+  factory AppNotification.fromJson(Map<String, dynamic> j) =>
+      AppNotification(
         id: j['id'] as String?,
-        title: (j['title'] ?? '') as String,
-        body: (j['body'] ?? '') as String,
-        time: DateTime.tryParse((j['time'] ?? '') as String) ?? DateTime.now(),
-        kind: (j['kind'] ?? 'info') as String,
-        read: (j['read'] ?? false) as bool,
+        title: _asString(j['title'], ''),
+        body: _asString(j['body'], ''),
+        time: DateTime.tryParse(_asString(j['time'], '')) ?? DateTime.now(),
+        kind: _asString(j['kind'], 'info'),
+        read: _asBool(j['read'], false),
       );
 }
 
@@ -333,9 +351,9 @@ class RecordingEntry {
       };
 
   factory RecordingEntry.fromJson(Map<String, dynamic> j) => RecordingEntry(
-        path: (j['path'] ?? '') as String,
-        time: DateTime.tryParse((j['time'] ?? '') as String) ?? DateTime.now(),
-        peer: (j['peer'] ?? '') as String,
+        path: _asString(j['path'], ''),
+        time: DateTime.tryParse(_asString(j['time'], '')) ?? DateTime.now(),
+        peer: _asString(j['peer'], ''),
       );
 }
 
@@ -369,10 +387,10 @@ class LocalContact {
 
   factory LocalContact.fromJson(Map<String, dynamic> j) => LocalContact(
         id: j['id'] as String?,
-        name: (j['name'] ?? '') as String,
-        number: (j['number'] ?? '') as String,
-        favorite: (j['favorite'] ?? false) as bool,
-        presence: (j['presence'] ?? 'Unknown') as String,
+        name: _asString(j['name'], ''),
+        number: _asString(j['number'], ''),
+        favorite: _asBool(j['favorite'], false),
+        presence: _asString(j['presence'], 'Unknown'),
         ringtone: j['ringtone'] as String?,
       );
 }

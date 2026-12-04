@@ -101,12 +101,14 @@ class DialpadScreenState extends State<DialpadScreen> {
                       ),
                     ),
                   const SizedBox(width: 8),
-                  _AccountChip(
-                    account: account,
-                    regState: account == null
-                        ? null
-                        : state.regStates[account.id],
-                    onTap: () => _showAccountPicker(context),
+                  Flexible(
+                    child: _AccountChip(
+                      account: account,
+                      regState: account == null
+                          ? null
+                          : state.regStates[account.id],
+                      onTap: () => _showAccountPicker(context),
+                    ),
                   ),
                 ],
               ),
@@ -120,15 +122,17 @@ class DialpadScreenState extends State<DialpadScreen> {
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: const Row(
-                    mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(Icons.do_not_disturb_on,
                           size: 16, color: XColors.danger),
                       SizedBox(width: 6),
-                      Text('Do Not Disturb is on — incoming calls are declined',
-                          style: TextStyle(
-                              color: XColors.danger,
-                              fontWeight: FontWeight.w600)),
+                      Expanded(
+                        child: Text(
+                            'Do Not Disturb is on — incoming calls are declined',
+                            style: TextStyle(
+                                color: XColors.danger,
+                                fontWeight: FontWeight.w600)),
+                      ),
                     ],
                   ),
                 ),
@@ -322,9 +326,10 @@ class DialpadScreenState extends State<DialpadScreen> {
     final state = context.read<AppState>();
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+        child: ListView(
+          shrinkWrap: true,
           children: [
             const ListTile(
                 title: Text('Call from account',
@@ -394,6 +399,8 @@ class _AccountChip extends StatelessWidget {
                   ? 'No account'
                   : '${account!.displayName} · ${regState?.label ?? ''}',
               style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12),
+              overflow: TextOverflow.ellipsis,
+              maxLines: 1,
             ),
             const SizedBox(width: 4),
             const Icon(Icons.keyboard_arrow_down, size: 16),

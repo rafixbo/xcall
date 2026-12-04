@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../models.dart';
@@ -33,10 +34,27 @@ class _RecentsScreenState extends State<RecentsScreen> {
             tooltip: 'Export history (CSV)',
             icon: const Icon(Icons.file_download_outlined),
             onPressed: () async {
-              final path = await state.exportHistory();
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('Call history exported to $path')));
+              try {
+                final path = await state.exportHistory();
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                    content: Text('Call history exported to $path'),
+                    // The path is inside the app's private documents
+                    // folder — offer to copy it, since the user cannot
+                    // browse there.
+                    action: SnackBarAction(
+                      label: 'Copy path',
+                      onPressed: () {
+                        Clipboard.setData(ClipboardData(text: path));
+                      },
+                    ),
+                  ));
+                }
+              } catch (e) {
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                      content: Text('Export failed: $e')));
+                }
               }
             },
           ),

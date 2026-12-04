@@ -141,18 +141,24 @@ class _ContactsScreenState extends State<ContactsScreen>
               style: TextStyle(color: Theme.of(context).hintColor),
             ),
             const SizedBox(height: 12),
-            FilledButton.icon(
-              onPressed: () async {
-                await state.loadPhoneContacts();
-                if (context.mounted && state.phoneContacts.isEmpty) {
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                      content: Text(
-                          'No phone contacts loaded — permission may be denied. Add contacts in-app instead.')));
-                }
-              },
-              icon: const Icon(Icons.sync),
-              label: const Text('Load phone contacts'),
-            ),
+            // "Load phone contacts" is a phone-only feature — on Windows
+            // it used to show "No phone contacts loaded — permission may
+            // be denied.", which is the wrong cause: there is no
+            // permission on Windows at all.
+            if (!Platform.isWindows)
+              FilledButton.icon(
+                onPressed: () async {
+                  await state.loadPhoneContacts();
+                  if (context.mounted && state.phoneContacts.isEmpty) {
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                        content: Text(state.phoneContactsDenied
+                            ? 'Contacts permission denied — enable it in system Settings, then try again.'
+                            : 'No phone contacts found. Add contacts in-app instead.')));
+                  }
+                },
+                icon: const Icon(Icons.sync),
+                label: const Text('Load phone contacts'),
+              ),
           ],
         ),
       );
@@ -255,29 +261,12 @@ class _ContactsScreenState extends State<ContactsScreen>
   Widget _contactTile(
       BuildContext context, AppState state, LocalContact c) {
     return ListTile(
-      leading: Stack(
-        children: [
-          XAvatar(name: c.name, size: 46),
-          Positioned(
-            right: 0,
-            bottom: 0,
-            child: Container(
-              width: 12,
-              height: 12,
-              decoration: BoxDecoration(
-                color: Colors.grey,
-                shape: BoxShape.circle,
-                border: Border.all(
-                    color: Theme.of(context).scaffoldBackgroundColor,
-                    width: 2),
-              ),
-            ),
-          ),
-        ],
-      ),
+      // No presence dot: presence is always "Unknown" (no BLF in v1),
+      // so the permanent grey dot was noise that looked broken.
+      leading: XAvatar(name: c.name, size: 46),
       title: Text(c.name,
           style: const TextStyle(fontWeight: FontWeight.w600)),
-      subtitle: Text('${c.number} · Presence: ${c.presence}'),
+      subtitle: Text(c.number),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -308,7 +297,22 @@ class _ContactsScreenState extends State<ContactsScreen>
                       SnackBar(content: Text('${c.name} blocked')));
                 }
               } else if (v == 'delete') {
-                await state.deleteLocalContact(c.id);
+                final ok = await showDialog<bool>(
+                  context: context,
+                  builder: (context) => AlertDialog(
+                    title: const Text('Delete contact?'),
+                    content: Text('Delete ${c.name} (${c.number})?'),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.pop(context, false),
+                          child: const Text('Cancel')),
+                      FilledButton(
+                          onPressed: () => Navigator.pop(context, true),
+                          child: const Text('Delete')),
+                    ],
+                  ),
+                );
+                if (ok == true) await state.deleteLocalContact(c.id);
               }
             },
             itemBuilder: (context) => const [
@@ -349,6 +353,8 @@ class _ContactsScreenState extends State<ContactsScreen>
           FilledButton(
             onPressed: () async {
               if (name.text.trim().isEmpty || number.text.trim().isEmpty) {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                    content: Text('Name and number are both required.')));
                 return;
               }
               await context

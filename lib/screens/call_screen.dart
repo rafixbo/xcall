@@ -9,6 +9,7 @@ import '../models.dart';
 import '../services/app_state.dart';
 import '../services/sip_service.dart';
 import '../widgets/ui.dart';
+import 'messages_screen.dart';
 
 /// Full-screen call UI. Shows the incoming screen (ringing pulse +
 /// slide-to-answer) for incoming calls, and the in-call screen otherwise.
@@ -39,15 +40,30 @@ class _CallScreenState extends State<CallScreen> {
         call.state != ActiveCallState.held;
     return Scaffold(
       backgroundColor: XColors.darkBg,
+      // Scrollable with a min-height: on short / landscape windows the
+      // fixed-size content (128 px avatar, slider, control grid) used to
+      // overflow with yellow stripes. The min-height keeps the Spacers
+      // working on tall screens; the scroll view takes over on short ones.
       body: SafeArea(
-        child: incoming
-            ? _IncomingView(call: call)
-            : _InCallView(
-                call: call,
-                showDtmf: _showDtmf,
-                onToggleDtmf: () => setState(() => _showDtmf = !_showDtmf),
-                onTransfer: () => _showTransferSheet(context, state, call),
+        child: LayoutBuilder(
+          builder: (context, constraints) => SingleChildScrollView(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: constraints.maxHeight),
+              child: IntrinsicHeight(
+                child: incoming
+                    ? _IncomingView(call: call)
+                    : _InCallView(
+                        call: call,
+                        showDtmf: _showDtmf,
+                        onToggleDtmf: () =>
+                            setState(() => _showDtmf = !_showDtmf),
+                        onTransfer: () =>
+                            _showTransferSheet(context, state, call),
+                      ),
               ),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -89,6 +105,13 @@ class _CallScreenState extends State<CallScreen> {
                 Expanded(
                   child: FilledButton(
                     onPressed: () async {
+                      if (_transferNumber.text.trim().isEmpty) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                                content: Text(
+                                    'Enter a number to transfer to.')));
+                        return;
+                      }
                       final err = await state
                           .blindTransfer(_transferNumber.text);
                       if (context.mounted) {
@@ -106,6 +129,13 @@ class _CallScreenState extends State<CallScreen> {
                 Expanded(
                   child: OutlinedButton(
                     onPressed: () async {
+                      if (_transferNumber.text.trim().isEmpty) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                                content: Text(
+                                    'Enter a number to transfer to.')));
+                        return;
+                      }
                       final err = await state
                           .startAttendedTransfer(_transferNumber.text);
                       if (context.mounted) {
@@ -194,10 +224,16 @@ class _IncomingView extends StatelessWidget {
                 label: 'Message',
                 color: Colors.white24,
                 onTap: () {
+                  // Decline, then open the conversation with this caller
+                  // so the reply can be typed right away — previously it
+                  // only showed "Reply from the Messages tab." and went
+                  // nowhere.
+                  final peer = call.remoteNumber;
                   state.declineCurrent();
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                      content: Text(
-                          'Call declined. Reply from the Messages tab.')));
+                  Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(
+                          builder: (_) => ConversationScreen(peer: peer)));
                 },
               ),
               _RoundAction(
@@ -282,14 +318,25 @@ class _InCallView extends StatelessWidget {
                       fontSize: 11)),
             ),
           const SizedBox(height: 16),
-          if (hasVideo)
+          if (hasVideo) ...[
+            Text(
+              call.displayName,
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 24,
+                  fontWeight: FontWeight.w800),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 6),
+            _CallTimer(call: call),
+            const SizedBox(height: 14),
             Expanded(
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(20),
                 child: _RemoteVideo(stream: call.remoteStream!),
               ),
-            )
-          else ...[
+            ),
+          ] else ...[
             const SizedBox(height: 24),
             XAvatar(name: call.displayName, size: 110, showMark: true),
             const SizedBox(height: 22),
@@ -310,6 +357,13 @@ class _InCallView extends StatelessWidget {
             // Own 1s ticker: only this line rebuilds, never the whole
             // call screen (v1 rebuilt everything every second).
             _CallTimer(call: call),
+            // A video call whose remote stream has not arrived yet used
+            // to look exactly like an audio call, with no hint.
+            if (call.isVideo) ...[
+              const SizedBox(height: 8),
+              const Text('Connecting video…',
+                  style: TextStyle(color: Colors.white70, fontSize: 13)),
+            ],
             const Spacer(),
           ],
           if (showDtmf) _DtmfPad(onTone: (t) => state.sendDtmf(t)),
@@ -338,7 +392,11 @@ class _InCallView extends StatelessWidget {
                     child: const Text('Swap',
                         style: TextStyle(color: XColors.emerald)),
                   ),
-                  if (state.heldCalls.isNotEmpty)
+                  // "Complete transfer" only while an attended transfer
+                  // is actually in progress — not for any held call
+                  // (plain Hold / Add-call showed it too, and it would
+                  // blind-transfer the held caller unexpectedly).
+                  if (state.transferInProgress)
                     TextButton(
                       onPressed: () async {
                         final err = await state.completeAttendedTransfer();
@@ -400,6 +458,8 @@ class _InCallView extends StatelessWidget {
                 icon: Icons.group_rounded,
                 label: 'Merge',
                 enabled: false,
+                disabledMessage:
+                    'Conference merge needs a server bridge — v2.',
                 onTap: () => _showMergeInfo(context),
               ),
               _CallControl(
@@ -409,14 +469,19 @@ class _InCallView extends StatelessWidget {
                 label: call.recording ? 'Stop rec' : 'Record',
                 active: call.recording,
                 onTap: () async {
+                  // Capture BEFORE the await: toggleRecording mutates
+                  // call.recording, so checking it afterwards inverted
+                  // the message (stop said "Recording started").
+                  final wasRecording = call.recording;
                   final err = await state.toggleRecording();
                   if (err != null && context.mounted) {
                     ScaffoldMessenger.of(context)
                         .showSnackBar(SnackBar(content: Text(err)));
-                  } else if (context.mounted && !call.recording) {
-                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                        content: Text(
-                            'Recording started — microphone only in v1 (see Settings → Recordings). Tell the other party you are recording.')));
+                  } else if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                        content: Text(wasRecording
+                            ? 'Recording stopped — saved to Settings → Recordings.'
+                            : 'Recording started — microphone only in v1 (see Settings → Recordings). Tell the other party you are recording.')));
                   }
                 },
               ),
@@ -424,11 +489,10 @@ class _InCallView extends StatelessWidget {
                 icon: Icons.videocam_rounded,
                 label: 'Video',
                 active: call.isVideo,
-                onTap: () {
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                      content: Text(
-                          'Video calls: place a video call from the dialpad. Mid-call video upgrade needs a re-INVITE — v2.')));
-                },
+                enabled: false,
+                disabledMessage:
+                    'Mid-call video upgrade needs a re-INVITE — v2. Place video calls from the dialpad.',
+                onTap: () {},
               ),
             ],
           ),
@@ -583,6 +647,7 @@ class _RemoteVideo extends StatefulWidget {
 
 class _RemoteVideoState extends State<_RemoteVideo> {
   final RTCVideoRenderer _renderer = RTCVideoRenderer();
+  String? _error;
 
   @override
   void initState() {
@@ -591,8 +656,14 @@ class _RemoteVideoState extends State<_RemoteVideo> {
   }
 
   Future<void> _init() async {
-    await _renderer.initialize();
-    _renderer.srcObject = widget.stream;
+    try {
+      await _renderer.initialize();
+      _renderer.srcObject = widget.stream;
+    } catch (e) {
+      // A failed renderer used to leave a black box with no error and no
+      // recovery — an unhandled async exception.
+      _error = '$e';
+    }
     if (mounted) setState(() {});
   }
 
@@ -612,6 +683,36 @@ class _RemoteVideoState extends State<_RemoteVideo> {
 
   @override
   Widget build(BuildContext context) {
+    if (_error != null) {
+      return Container(
+        color: Colors.black,
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.videocam_off,
+                    color: Colors.white54, size: 40),
+                const SizedBox(height: 10),
+                Text('Video unavailable: $_error',
+                    style:
+                        const TextStyle(color: Colors.white70, fontSize: 13),
+                    textAlign: TextAlign.center),
+                const SizedBox(height: 12),
+                OutlinedButton(
+                  onPressed: () {
+                    setState(() => _error = null);
+                    _init();
+                  },
+                  child: const Text('Retry video'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
     return RTCVideoView(_renderer,
         objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover);
   }
@@ -664,12 +765,17 @@ class _CallControl extends StatelessWidget {
     required this.onTap,
     this.active = false,
     this.enabled = true,
+    this.disabledMessage,
   });
   final IconData icon;
   final String label;
   final VoidCallback onTap;
   final bool active;
   final bool enabled;
+
+  /// Shown when the control is tapped while disabled, so a greyed-out
+  /// button never silently does nothing — it explains itself.
+  final String? disabledMessage;
 
   @override
   Widget build(BuildContext context) {
@@ -681,7 +787,14 @@ class _CallControl extends StatelessWidget {
     return Opacity(
       opacity: enabled ? 1 : 0.55,
       child: XPressable(
-        onTap: onTap,
+        onTap: () {
+          if (enabled) {
+            onTap();
+          } else if (disabledMessage != null) {
+            ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(disabledMessage!)));
+          }
+        },
         child: SizedBox(
           width: 72,
           child: Column(

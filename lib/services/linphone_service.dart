@@ -33,6 +33,8 @@ class LinphoneService implements SipEngine {
   StreamSubscription<fpl.Event>? _eventsSub;
   String? _activeAccountId;
   Timer? _regPollTimer;
+  Timer? _regWatchdog;
+  final Set<String> _startingAccounts = {};
 
   final Map<String, ActiveCall> _byFplUuid = {};
   ActiveCall? _outgoingProvisional;
@@ -45,6 +47,7 @@ class LinphoneService implements SipEngine {
   void dispose() {
     _eventsSub?.cancel();
     _regPollTimer?.cancel();
+    _regWatchdog?.cancel();
     _win.dispose();
   }
 
@@ -54,8 +57,24 @@ class LinphoneService implements SipEngine {
       await _win.startAccount(account, password);
       return;
     }
-    // One native account at a time — stop the previous one first.
-    if (_activeAccountId != null && _activeAccountId != account.id) {
+    // One (re)registration at a time per account — a second Retry tap
+    // while the first is still in flight must not start a parallel core.
+    if (!_startingAccounts.add(account.id)) return;
+    try {
+      await _startAccountAndroid(account, password);
+    } finally {
+      _startingAccounts.remove(account.id);
+    }
+  }
+
+  Future<void> _startAccountAndroid(
+      SipAccount account, String password) async {
+    // Clean restart: stop any previous native session first (the same
+    // account too — a failed core must not be re-used for a Retry),
+    // unless a native call is live, in which case re-register in place.
+    if (_activeAccountId != null &&
+        _byFplUuid.isEmpty &&
+        _outgoingProvisional == null) {
       await stopAccount(_activeAccountId!);
     }
     _activeAccountId = account.id;
@@ -65,6 +84,22 @@ class LinphoneService implements SipEngine {
       RegState.registering,
       'Connecting to ${account.attemptedEndpoint}…',
     );
+    // Arm the 15 s watchdog BEFORE any await that could hang
+    // (initializePhoneLib / start). The 1 s poll below only starts after
+    // start() returns, so without this a hanging start() left the UI on
+    // "Registering…" forever — the Android "reg button does nothing" bug.
+    _regWatchdog?.cancel();
+    _regWatchdog = Timer(const Duration(seconds: 15), () {
+      if (_activeAccountId == account.id) {
+        _cb.onRegistration(
+          account.id,
+          RegState.failed,
+          'No registration response from ${account.attemptedEndpoint} in 15s. '
+          'A wrong password usually answers 401 quickly — silence usually means '
+          'the wrong host/port, or UDP is blocked on this network.',
+        );
+      }
+    });
     try {
       final auth = fpl.Auth(
         username: account.username,
@@ -100,6 +135,7 @@ class LinphoneService implements SipEngine {
         } catch (_) {}
         if (registered) {
           t.cancel();
+          _regWatchdog?.cancel();
           _cb.onRegistration(
             account.id,
             RegState.registered,
@@ -109,6 +145,7 @@ class LinphoneService implements SipEngine {
         }
         if (waited >= 15) {
           t.cancel();
+          _regWatchdog?.cancel();
           _cb.onRegistration(
             account.id,
             RegState.failed,
@@ -120,6 +157,7 @@ class LinphoneService implements SipEngine {
       });
     } catch (e) {
       _regPollTimer?.cancel();
+      _regWatchdog?.cancel();
       _cb.onRegistration(account.id, RegState.failed, e.toString());
     }
   }
@@ -130,6 +168,7 @@ class LinphoneService implements SipEngine {
       return;
     }
     _regPollTimer?.cancel();
+    _regWatchdog?.cancel();
     if (_activeAccountId == accountId) {
       _activeAccountId = null;
       _byFplUuid.clear();

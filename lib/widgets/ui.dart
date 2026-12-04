@@ -203,7 +203,10 @@ ThemeData xcallTheme(bool dark) {
       titleTextStyle: TextStyle(
           color: text, fontSize: 15, fontWeight: FontWeight.w600),
       subtitleTextStyle: TextStyle(color: textSecondary, fontSize: 13),
-      contentPadding: EdgeInsets.zero,
+      // Zero padding used to leave list avatars/text flush against the
+      // screen edges. Tiles that need edge-to-edge layout set their own
+      // contentPadding explicitly.
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16),
     ),
     pageTransitionsTheme: const PageTransitionsTheme(builders: {
       TargetPlatform.android: pageTransition,
@@ -440,7 +443,10 @@ class _StaggerState extends State<Stagger>
   @override
   void initState() {
     super.initState();
-    Future<void>.delayed(Duration(milliseconds: widget.index * 45), () {
+    // Cap the stagger: item 15 used to stay invisible for ~675 ms.
+    Future<void>.delayed(
+        Duration(milliseconds: (widget.index > 8 ? 8 : widget.index) * 45),
+        () {
       if (mounted) _c.forward();
     });
   }
@@ -756,7 +762,9 @@ class _SlideToAnswerState extends State<SlideToAnswer> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth;
-        final maxDx = width - 72;
+        // Guard: a track narrower than the 72 px knob used to make
+        // clamp(0, negative) throw.
+        final maxDx = width - 72 > 0 ? width - 72 : 0.0;
         return Container(
           height: 64,
           decoration: BoxDecoration(

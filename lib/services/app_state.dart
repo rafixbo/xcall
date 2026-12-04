@@ -118,6 +118,11 @@ class AppState extends ChangeNotifier {
   // ---- calls ---------------------------------------------------------------
   ActiveCall? currentCall;
   List<ActiveCall> heldCalls = [];
+
+  /// True only while an attended transfer is in progress (hold → call the
+  /// second party → complete). The "Complete transfer" button must only
+  /// appear then — not for any held call (e.g. plain Hold / Add-call).
+  bool transferInProgress = false;
   Timer? _demoTimer;
   Timer? _autoAnswerTimer;
 
@@ -137,37 +142,59 @@ class AppState extends ChangeNotifier {
 
   int get unreadNotifications =>
       notifications.where((n) => !n.read).length;
-  int get missedCount => recents
-      .where((r) =>
-          r.direction == CallDirection.missed &&
-          r.time.isAfter(DateTime.now().subtract(const Duration(days: 1))))
-      .length;
+  int get missedCount =>
+      recents.where((r) => r.direction == CallDirection.missed).length;
 
   // ---- lifecycle -----------------------------------------------------------
+  bool _initializing = false;
+  final Set<String> _registering = {};
+  Timer? _clearCallTimer;
+
+  @override
+  void dispose() {
+    _demoTimer?.cancel();
+    _autoAnswerTimer?.cancel();
+    _clearCallTimer?.cancel();
+    super.dispose();
+  }
+
   Future<void> init() async {
-    await _loadAll();
-    await _push.init();
-    CallKitService.requestPermissions();
-    CallKitService.onEvent.listen(_onCallKitEvent);
-    await _requestMicPermission();
-    if (demoMode) _seedDemoData();
-    // Start every account that wants to register.
-    for (final account in accounts) {
-      if (account.registerOnStartup) {
-        final pw = await _readPassword(account.id);
-        if (pw != null && pw.isNotEmpty) {
-          regStates[account.id] = RegState.registering;
-          unawaited(_startAccountEngine(account, pw));
+    // Never run twice at once (Shell's Retry button can re-run init).
+    // And never leave the app on the loading spinner: even if a step
+    // throws, _ready is set in finally so the UI appears with an error
+    // state instead of spinning forever.
+    if (_initializing) return;
+    _initializing = true;
+    try {
+      await _loadAll();
+      await _push.init();
+      CallKitService.requestPermissions();
+      CallKitService.onEvent.listen(_onCallKitEvent);
+      await _requestMicPermission();
+      if (demoMode) _seedDemoData();
+      // Start every account that wants to register.
+      for (final account in accounts) {
+        if (account.registerOnStartup) {
+          final pw = await _readPassword(account.id);
+          if (pw != null && pw.isNotEmpty) {
+            regStates[account.id] = RegState.registering;
+            unawaited(_startAccountEngine(account, pw));
+          } else {
+            regStates[account.id] = RegState.failed;
+            regReasons[account.id] =
+                'No password saved on this device — edit the account and enter its password. Accounts and passwords do not sync between phone and PC.';
+          }
         } else {
-          regStates[account.id] = RegState.failed;
-          regReasons[account.id] = 'No password saved — edit the account.';
+          regStates[account.id] = RegState.standby;
         }
-      } else {
-        regStates[account.id] = RegState.standby;
       }
+    } catch (e) {
+      debugPrint('XCALL init error: $e');
+    } finally {
+      _ready = true;
+      _initializing = false;
+      notifyListeners();
     }
-    _ready = true;
-    notifyListeners();
   }
 
   Future<void> _requestMicPermission() async {
@@ -184,34 +211,58 @@ class AppState extends ChangeNotifier {
 
   Future<void> _loadAll() async {
     final p = await _prefs;
-    try {
+    // One key per try/catch: a single corrupt entry used to abort the
+    // whole load, leaving every later list (recents, threads, contacts…)
+    // empty in memory even though the data was still on disk.
+    Future<void> loadKey(String key, void Function() apply) async {
+      try {
+        apply();
+      } catch (e) {
+        debugPrint('XCALL load error ($key): $e');
+      }
+    }
+
+    await loadKey('xcall_accounts', () {
       final raw = p.getString('xcall_accounts');
       if (raw != null) {
         accounts = (jsonDecode(raw) as List)
             .map((e) => SipAccount.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList();
       }
-      activeAccountId = p.getString('xcall_active_account') ?? accounts.firstOrNull?.id;
+      activeAccountId =
+          p.getString('xcall_active_account') ?? accounts.firstOrNull?.id;
+    });
+    await loadKey('xcall_settings', () {
       final s = p.getString('xcall_settings');
-      if (s != null) _applySettings(Map<String, dynamic>.from(jsonDecode(s) as Map));
+      if (s != null) {
+        _applySettings(Map<String, dynamic>.from(jsonDecode(s) as Map));
+      }
+    });
+    await loadKey('xcall_recents', () {
       final r = p.getString('xcall_recents');
       if (r != null) {
         recents = (jsonDecode(r) as List)
             .map((e) => CallRecord.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList();
       }
+    });
+    await loadKey('xcall_threads', () {
       final t = p.getString('xcall_threads');
       if (t != null) {
         threads = (jsonDecode(t) as List)
             .map((e) => ChatThread.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList();
       }
+    });
+    await loadKey('xcall_notifications', () {
       final n = p.getString('xcall_notifications');
       if (n != null) {
         notifications = (jsonDecode(n) as List)
             .map((e) => AppNotification.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList();
       }
+    });
+    await loadKey('xcall_contacts', () {
       final c = p.getString('xcall_contacts');
       if (c != null) {
         localContacts = (jsonDecode(c) as List)
@@ -219,6 +270,8 @@ class AppState extends ChangeNotifier {
             .toList();
       }
       blockedNumbers = p.getStringList('xcall_blocked') ?? [];
+    });
+    await loadKey('xcall_recordings', () {
       final rec = p.getString('xcall_recordings');
       if (rec != null) {
         recordings = (jsonDecode(rec) as List)
@@ -227,29 +280,51 @@ class AppState extends ChangeNotifier {
       }
       voicemailWaiting = p.getBool('xcall_vm_waiting') ?? false;
       voicemailUnread = p.getInt('xcall_vm_unread') ?? 0;
-    } catch (e) {
-      debugPrint('XCALL load error: $e');
-    }
+    });
   }
 
   void _applySettings(Map<String, dynamic> s) {
-    darkMode = s['darkMode'] ?? true;
-    demoMode = s['demoMode'] ?? false;
-    dnd = s['dnd'] ?? false;
-    autoAnswer = s['autoAnswer'] ?? false;
-    autoAnswerDelay = s['autoAnswerDelay'] ?? 5;
-    ringtoneEnabled = s['ringtoneEnabled'] ?? true;
-    vibrationEnabled = s['vibrationEnabled'] ?? true;
-    speakerDefault = s['speakerDefault'] ?? false;
-    echoCancellation = s['echoCancellation'] ?? true;
-    noiseSuppression = s['noiseSuppression'] ?? true;
-    pushEnabled = s['pushEnabled'] ?? true;
-    preferredCodec = s['preferredCodec'] ?? 'Opus';
-    stunServer = s['stunServer'] ?? 'stun:stun.l.google.com:19302';
-    turnServer = s['turnServer'] ?? '';
-    turnUsername = s['turnUsername'] ?? '';
-    selectedMicId = s['selectedMicId'] ?? '';
-    selectedSpeakerId = s['selectedSpeakerId'] ?? '';
+    darkMode = s['darkMode'] is bool ? s['darkMode'] as bool : true;
+    demoMode = s['demoMode'] is bool ? s['demoMode'] as bool : false;
+    dnd = s['dnd'] is bool ? s['dnd'] as bool : false;
+    autoAnswer = s['autoAnswer'] is bool ? s['autoAnswer'] as bool : false;
+    // The auto-answer dropdown only offers 0/2/5/10/15 — an imported or
+    // hand-edited value outside that list used to crash Settings on open.
+    final delay = s['autoAnswerDelay'];
+    autoAnswerDelay = delay is num
+        ? [0, 2, 5, 10, 15].reduce(
+            (a, b) => (delay - a).abs() < (delay - b).abs() ? a : b)
+        : 5;
+    ringtoneEnabled =
+        s['ringtoneEnabled'] is bool ? s['ringtoneEnabled'] as bool : true;
+    vibrationEnabled = s['vibrationEnabled'] is bool
+        ? s['vibrationEnabled'] as bool
+        : true;
+    speakerDefault =
+        s['speakerDefault'] is bool ? s['speakerDefault'] as bool : false;
+    echoCancellation = s['echoCancellation'] is bool
+        ? s['echoCancellation'] as bool
+        : true;
+    noiseSuppression = s['noiseSuppression'] is bool
+        ? s['noiseSuppression'] as bool
+        : true;
+    pushEnabled =
+        s['pushEnabled'] is bool ? s['pushEnabled'] as bool : true;
+    const codecs = ['Opus', 'G.722', 'PCMU', 'PCMA', 'iLBC'];
+    final codec = s['preferredCodec'];
+    preferredCodec =
+        codec is String && codecs.contains(codec) ? codec : 'Opus';
+    stunServer = s['stunServer'] is String
+        ? s['stunServer'] as String
+        : 'stun:stun.l.google.com:19302';
+    turnServer = s['turnServer'] is String ? s['turnServer'] as String : '';
+    turnUsername =
+        s['turnUsername'] is String ? s['turnUsername'] as String : '';
+    selectedMicId =
+        s['selectedMicId'] is String ? s['selectedMicId'] as String : '';
+    selectedSpeakerId = s['selectedSpeakerId'] is String
+        ? s['selectedSpeakerId'] as String
+        : '';
   }
 
   Map<String, dynamic> _settingsJson() => {
@@ -308,57 +383,85 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<void> _writePassword(String accountId, String password) async {
+  /// Stores the password and verifies it round-trips. flutter_secure_storage
+  /// can fail silently on some devices (Keystore errors are swallowed by
+  /// the old code) — then every registration said "No password saved"
+  /// and Retry looked dead. Now a failed store is reported at save time.
+  Future<bool> _writePassword(String accountId, String password) async {
     try {
       if (password.isEmpty) {
         await _secure.delete(key: 'xcall_pw_$accountId');
       } else {
         await _secure.write(key: 'xcall_pw_$accountId', value: password);
       }
-    } catch (_) {}
+      final back = await _secure.read(key: 'xcall_pw_$accountId');
+      return password.isEmpty ? back == null : back == password;
+    } catch (_) {
+      return false;
+    }
   }
 
   // ---- accounts ------------------------------------------------------------
-  Future<void> addOrUpdateAccount(SipAccount account, String password) async {
-    final idx = accounts.indexWhere((a) => a.id == account.id);
-    if (idx >= 0) {
-      accounts[idx] = account;
-    } else {
-      accounts.add(account);
-    }
-    activeAccountId ??= account.id;
-    await _writePassword(account.id, password);
-    await _saveAll();
-    if (account.registerOnStartup) {
-      regStates[account.id] = RegState.registering;
+  /// Saves an account. Returns an error string when the save itself failed
+  /// (e.g. the password could not be stored on this device), else null.
+  Future<String?> addOrUpdateAccount(
+      SipAccount account, String password) async {
+    try {
+      final idx = accounts.indexWhere((a) => a.id == account.id);
+      if (idx >= 0) {
+        accounts[idx] = account;
+      } else {
+        accounts.add(account);
+      }
+      activeAccountId ??= account.id;
+      final stored = await _writePassword(account.id, password);
+      if (!stored) {
+        return 'Password could not be saved on this device (secure storage failed). The account is saved, but registration will fail until the password can be stored — try again, or restart the app.';
+      }
+      await _saveAll();
+      if (account.registerOnStartup) {
+        regStates[account.id] = RegState.registering;
+        notifyListeners();
+        await _startAccountEngine(account, password);
+      }
       notifyListeners();
-      await _startAccountEngine(account, password);
+      return null;
+    } catch (e) {
+      return 'Could not save the account: $e';
     }
-    notifyListeners();
   }
 
   /// Route an account to its engine and start registration, logging the
   /// attempt in Diagnostics first. WSS/TCP → sip_ua; UDP/TLS → Linphone
   /// (Android via flutter_phone_lib, Windows via the xcall_linphone
-  /// plugin wrapping the Linphone C API).
+  /// plugin wrapping the Linphone C API). Never throws: any failure is
+  /// reported as a Failed state + reason on the card, so a fire-and-forget
+  /// Retry tap can never die silently.
   Future<void> _startAccountEngine(SipAccount account, String password) async {
-    final diag = _diagFor(account.id, account);
-    diag.lastAttemptAt = DateTime.now();
-    diag.transportState = '';
-    _diagLog(account.id,
-        'Registering via ${account.transport} → ${account.attemptedEndpoint}');
-    // Stop the other engine's session for THIS account (transport changed).
-    if (account.usesNativeEngine) {
-      await _sip.stopAccount(account.id);
-      await _lin.startAccount(account, password);
-    } else {
-      await _lin.stopAccount(account.id);
-      await _sip.startAccount(
-        account,
-        password,
-        echoCancellation: echoCancellation,
-        noiseSuppression: noiseSuppression,
-      );
+    try {
+      final diag = _diagFor(account.id, account);
+      diag.lastAttemptAt = DateTime.now();
+      diag.transportState = '';
+      _diagLog(account.id,
+          'Registering via ${account.transport} → ${account.attemptedEndpoint}');
+      // Stop the other engine's session for THIS account (transport changed).
+      if (account.usesNativeEngine) {
+        await _sip.stopAccount(account.id);
+        await _lin.startAccount(account, password);
+      } else {
+        await _lin.stopAccount(account.id);
+        await _sip.startAccount(
+          account,
+          password,
+          echoCancellation: echoCancellation,
+          noiseSuppression: noiseSuppression,
+        );
+      }
+    } catch (e) {
+      regStates[account.id] = RegState.failed;
+      regReasons[account.id] = 'Registration failed: $e';
+      _diagLog(account.id, 'ERROR: $e');
+      notifyListeners();
     }
   }
 
@@ -366,15 +469,21 @@ class AppState extends ChangeNotifier {
   /// result, then returns a human-readable outcome for the Diagnostics
   /// sheet. Never hangs: the engines fail at 15s by themselves.
   Future<String> testConnection(String accountId) async {
-    final account = accounts.firstWhere((a) => a.id == accountId);
+    final account =
+        accounts.where((a) => a.id == accountId).firstOrNull;
+    if (account == null) return 'Account no longer exists.';
     final pw = await _readPassword(accountId);
     if (pw == null || pw.isEmpty) {
-      return 'No password saved — edit the account and enter its password.';
+      return 'No password saved on this device — edit the account and enter its password. Accounts and passwords do not sync between phone and PC.';
     }
     regStates[accountId] = RegState.registering;
     regReasons[accountId] = 'Testing…';
     notifyListeners();
-    await _startAccountEngine(account, pw);
+    try {
+      await _startAccountEngine(account, pw);
+    } catch (e) {
+      return 'Registration failed: $e';
+    }
     for (var i = 0; i < 32; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 500));
       final s = regStates[accountId];
@@ -392,34 +501,48 @@ class AppState extends ChangeNotifier {
   /// Update account fields WITHOUT touching the stored password
   /// (used by the forwarding dialog and by account edits where the
   /// password field was left blank). Re-registers with the stored password.
-  Future<void> addOrUpdateAccountKeepPassword(SipAccount account) async {
-    final idx = accounts.indexWhere((a) => a.id == account.id);
-    if (idx >= 0) {
-      accounts[idx] = account;
-    } else {
-      accounts.add(account);
-    }
-    activeAccountId ??= account.id;
-    await _saveAll();
-    if (account.registerOnStartup) {
-      final pw = await _readPassword(account.id);
-      if (pw != null && pw.isNotEmpty) {
-        regStates[account.id] = RegState.registering;
-        notifyListeners();
-        await _startAccountEngine(account, pw);
+  /// Returns an error string when the save itself failed, else null.
+  Future<String?> addOrUpdateAccountKeepPassword(SipAccount account) async {
+    try {
+      final idx = accounts.indexWhere((a) => a.id == account.id);
+      if (idx >= 0) {
+        accounts[idx] = account;
+      } else {
+        accounts.add(account);
       }
+      activeAccountId ??= account.id;
+      await _saveAll();
+      if (account.registerOnStartup) {
+        final pw = await _readPassword(account.id);
+        if (pw != null && pw.isNotEmpty) {
+          regStates[account.id] = RegState.registering;
+          notifyListeners();
+          await _startAccountEngine(account, pw);
+        }
+      }
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return 'Could not save the account: $e';
     }
-    notifyListeners();
   }
 
   Future<void> deleteAccount(String accountId) async {
-    await _sip.stopAccount(accountId);
-    await _lin.stopAccount(accountId);
+    try {
+      await _sip.stopAccount(accountId);
+      await _lin.stopAccount(accountId);
+    } catch (_) {}
     accounts.removeWhere((a) => a.id == accountId);
     await _writePassword(accountId, '');
     regStates.remove(accountId);
     regReasons.remove(accountId);
     diagnostics.remove(accountId);
+    // A deleted account must not leave a live call screen behind.
+    if (currentCall?.accountId == accountId) {
+      _clearCallTimer?.cancel();
+      currentCall = null;
+    }
+    heldCalls.removeWhere((c) => c.accountId == accountId);
     if (activeAccountId == accountId) {
       activeAccountId = accounts.firstOrNull?.id;
     }
@@ -434,22 +557,43 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> reregisterAccount(String accountId) async {
-    final account = accounts.firstWhere((a) => a.id == accountId);
-    final pw = await _readPassword(accountId);
-    if (pw == null || pw.isEmpty) {
-      regStates[accountId] = RegState.failed;
-      regReasons[accountId] = 'No password saved — edit the account.';
+    // Guard against a second Retry tap while one is in flight, and never
+    // throw: this is called fire-and-forget from the account card, so an
+    // exception here used to vanish and the button looked dead.
+    if (!_registering.add(accountId)) return;
+    try {
+      final account =
+          accounts.where((a) => a.id == accountId).firstOrNull;
+      if (account == null) return;
+      final pw = await _readPassword(accountId);
+      if (pw == null || pw.isEmpty) {
+        regStates[accountId] = RegState.failed;
+        regReasons[accountId] =
+            'No password saved on this device — edit the account and enter its password. Accounts and passwords do not sync between phone and PC.';
+        _diagLog(accountId,
+            'Retry: no password stored on this device — nothing to register with.');
+        notifyListeners();
+        return;
+      }
+      regStates[accountId] = RegState.registering;
+      regReasons[accountId] = '';
       notifyListeners();
-      return;
+      await _startAccountEngine(account, pw);
+    } catch (e) {
+      regStates[accountId] = RegState.failed;
+      regReasons[accountId] = 'Registration failed: $e';
+      _diagLog(accountId, 'Retry ERROR: $e');
+      notifyListeners();
+    } finally {
+      _registering.remove(accountId);
     }
-    regStates[accountId] = RegState.registering;
-    notifyListeners();
-    await _startAccountEngine(account, pw);
   }
 
   Future<void> unregisterAccount(String accountId) async {
-    await _sip.stopAccount(accountId);
-    await _lin.stopAccount(accountId);
+    try {
+      await _sip.stopAccount(accountId);
+      await _lin.stopAccount(accountId);
+    } catch (_) {}
     regStates[accountId] = RegState.unregistered;
     regReasons[accountId] = '';
     notifyListeners();
@@ -526,6 +670,7 @@ class AppState extends ChangeNotifier {
     }
     if (call.state == ActiveCallState.ended ||
         call.state == ActiveCallState.failed) {
+      transferInProgress = false;
       if (currentCall?.id == call.id) {
         final wasIncoming = call.direction == CallDirection.incoming;
         final wasConnected = call.connectedAt != null;
@@ -541,7 +686,19 @@ class AppState extends ChangeNotifier {
           unawaited(CallKitService.endCall(call.callKitId!));
         }
         if (call.recording) unawaited(stopRecording(call));
-        currentCall = heldCalls.isEmpty ? null : heldCalls.removeLast();
+        if (heldCalls.isNotEmpty) {
+          currentCall = heldCalls.removeLast();
+        } else {
+          // Keep the ended call on screen for a few seconds so the user
+          // actually sees "Call ended" / "Call failed — <reason>" instead
+          // of the screen vanishing with no explanation.
+          final endedId = call.id;
+          _clearCallTimer?.cancel();
+          _clearCallTimer = Timer(const Duration(milliseconds: 3500), () {
+            if (currentCall?.id == endedId) currentCall = null;
+            notifyListeners();
+          });
+        }
       } else {
         heldCalls.removeWhere((c) => c.id == call.id);
       }
@@ -649,8 +806,15 @@ class AppState extends ChangeNotifier {
     if (regStates[account.id] != RegState.registered) {
       return 'Account ${account.username} is not registered (${regStates[account.id]?.label ?? 'unknown'}). Check Settings → Accounts.';
     }
-    final call = await _engineForAccount(account).makeCall(account.id, target, video: video);
+    ActiveCall? call;
+    try {
+      call = await _engineForAccount(account)
+          .makeCall(account.id, target, video: video);
+    } catch (e) {
+      return 'Could not place the call: $e';
+    }
     if (call == null) return 'Could not place the call — not connected to the server.';
+    _clearCallTimer?.cancel();
     currentCall = call;
     if (!call.isNative) {
       unawaited(CallKitService.showOutgoing(
@@ -723,6 +887,7 @@ class AppState extends ChangeNotifier {
     final call = currentCall;
     if (call == null) return 'No active call.';
     if (call.isDemo) return 'Transfer needs a real SIP call (demo call).';
+    if (target.trim().isEmpty) return 'Enter a number to transfer to.';
     _engineFor(call).blindTransfer(call, target);
     return null;
   }
@@ -733,8 +898,12 @@ class AppState extends ChangeNotifier {
     final call = currentCall;
     if (call == null) return 'No active call.';
     if (call.isDemo) return 'Transfer needs a real SIP call (demo call).';
+    if (target.trim().isEmpty) return 'Enter a number to transfer to.';
     _engineFor(call).holdCall(call, true);
+    transferInProgress = true;
+    notifyListeners();
     final err = await dial(target);
+    if (err != null) transferInProgress = false;
     return err;
   }
 
@@ -743,10 +912,14 @@ class AppState extends ChangeNotifier {
       return 'No held call to transfer.';
     }
     final first = heldCalls.first;
-    if (first.isNative) {
-      await _lin.completeAttendedTransfer();
-    } else {
-      _sip.blindTransfer(first, currentCall!.remoteNumber);
+    try {
+      if (first.isNative) {
+        await _lin.completeAttendedTransfer();
+      } else {
+        _sip.blindTransfer(first, currentCall!.remoteNumber);
+      }
+    } finally {
+      transferInProgress = false;
     }
     return null;
   }
@@ -862,12 +1035,31 @@ class AppState extends ChangeNotifier {
 
   // ---- messaging (SIP MESSAGE) ----------------------------------------------
   ChatThread _threadFor(String peer) {
+    final canon = canonicalNumber(peer);
     for (final t in threads) {
-      if (t.peer == peer) return t;
+      if (canonicalNumber(t.peer) == canon) return t;
     }
     final t = ChatThread(peer: peer, peerName: _nameFor(peer));
     threads.insert(0, t);
     return t;
+  }
+
+  /// Find the thread for a peer, or null (used by the conversation screen
+  /// so a thread is not created just by looking).
+  ChatThread? findThread(String peer) {
+    final canon = canonicalNumber(peer);
+    for (final t in threads) {
+      if (canonicalNumber(t.peer) == canon) return t;
+    }
+    return null;
+  }
+
+  Future<void> deleteMessage(String threadId, String msgId) async {
+    for (final t in threads) {
+      if (t.id == threadId) t.messages.removeWhere((m) => m.id == msgId);
+    }
+    await _saveAll();
+    notifyListeners();
   }
 
   void _receiveMessage(String from, String body) {
@@ -948,29 +1140,50 @@ class AppState extends ChangeNotifier {
   }
 
   // ---- contacts / favorites / blocking -----------------------------------------
+  /// Canonical form for comparing phone numbers: the same person reached
+  /// as +8801711…, 8801711… and 01711… is one person. Without this,
+  /// messages opened from Contacts showed an empty thread while the
+  /// history sat under a differently-formatted peer.
+  static String canonicalNumber(String number) {
+    final digits = number.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.length == 13 && digits.startsWith('880')) {
+      return '0${digits.substring(3)}';
+    }
+    return digits;
+  }
+
   String? _nameFor(String number) {
-    final clean = number.replaceAll(RegExp(r'[^0-9+]'), '');
+    final clean = canonicalNumber(number);
     for (final c in localContacts) {
-      if (c.number.replaceAll(RegExp(r'[^0-9+]'), '') == clean) return c.name;
+      if (canonicalNumber(c.number) == clean) return c.name;
     }
     for (final c in phoneContacts) {
-      final phones = c.phones.map((p) => p.number.replaceAll(RegExp(r'[^0-9+]'), ''));
+      final phones = c.phones.map((p) => canonicalNumber(p.number));
       if (phones.contains(clean)) return c.displayName;
     }
     return null;
   }
 
   Future<void> loadPhoneContacts() async {
+    phoneContactsDenied = false;
     try {
       if (!(Platform.isAndroid || Platform.isIOS)) return;
       final status = await Permission.contacts.request();
-      if (!status.isGranted) return;
+      if (!status.isGranted) {
+        phoneContactsDenied = true;
+        notifyListeners();
+        return;
+      }
       phoneContacts = await phone.FlutterContacts.getAll(
         properties: {phone.ContactProperty.name, phone.ContactProperty.phone},
       );
       notifyListeners();
     } catch (_) {}
   }
+
+  /// True when the user denied the contacts permission (so the UI can say
+  /// "permission denied" instead of the misleading "no contacts loaded").
+  bool phoneContactsDenied = false;
 
   Future<void> addLocalContact(String name, String number) async {
     localContacts.add(LocalContact(name: name, number: number));
@@ -1034,6 +1247,15 @@ class AppState extends ChangeNotifier {
       audioDevices = await navigator.mediaDevices.enumerateDevices();
       notifyListeners();
     } catch (_) {}
+  }
+
+  Future<void> deleteRecording(String path) async {
+    recordings.removeWhere((r) => r.path == path);
+    try {
+      await File(path).delete();
+    } catch (_) {}
+    await _saveAll();
+    notifyListeners();
   }
 
   // ---- demo mode -------------------------------------------------------------------
@@ -1134,6 +1356,7 @@ class AppState extends ChangeNotifier {
     try {
       final data = Map<String, dynamic>.from(jsonDecode(raw) as Map);
       final list = (data['accounts'] as List?) ?? [];
+      final importedIds = <String>[];
       for (final item in list) {
         final acc = SipAccount.fromJson(Map<String, dynamic>.from(item as Map));
         final idx = accounts.indexWhere((a) => a.id == acc.id);
@@ -1142,6 +1365,7 @@ class AppState extends ChangeNotifier {
         } else {
           accounts.add(acc);
         }
+        importedIds.add(acc.id);
       }
       if (data['settings'] is Map) {
         _applySettings(Map<String, dynamic>.from(data['settings'] as Map));
@@ -1159,6 +1383,26 @@ class AppState extends ChangeNotifier {
       }
       activeAccountId ??= accounts.firstOrNull?.id;
       await _saveAll();
+      // Imported accounts used to sit at "Unknown" until restart or a
+      // manual Retry each. Start registration now for every imported
+      // account that has a stored password on this device.
+      for (final id in importedIds) {
+        final acc = accounts.where((a) => a.id == id).firstOrNull;
+        if (acc == null) continue;
+        if (!acc.registerOnStartup) {
+          regStates[id] = RegState.standby;
+          continue;
+        }
+        final pw = await _readPassword(id);
+        if (pw != null && pw.isNotEmpty) {
+          regStates[id] = RegState.registering;
+          unawaited(_startAccountEngine(acc, pw));
+        } else {
+          regStates[id] = RegState.failed;
+          regReasons[id] =
+              'No password saved on this device — edit the account and enter its password.';
+        }
+      }
       notifyListeners();
       return null;
     } catch (e) {

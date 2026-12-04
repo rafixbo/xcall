@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -51,10 +53,36 @@ class _ShellState extends State<Shell> {
   int _tab = 0;
   final GlobalKey<DialpadScreenState> _dialpadKey =
       GlobalKey<DialpadScreenState>();
+  bool _loadingSlow = false;
+  Timer? _loadingTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    // If init() stalls (storage / push hangs), the bare spinner used to
+    // spin forever with no message and no way out. After 15 s, offer
+    // a Retry instead.
+    _loadingTimer = Timer(const Duration(seconds: 15), () {
+      if (mounted && !context.read<AppState>().ready) {
+        setState(() => _loadingSlow = true);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _loadingTimer?.cancel();
+    super.dispose();
+  }
 
   Future<void> _dialNumber(String number) async {
     final state = context.read<AppState>();
-    final err = await state.dial(number);
+    String? err;
+    try {
+      err = await state.dial(number);
+    } catch (e) {
+      err = 'Could not place the call: $e';
+    }
     if (err != null && mounted) {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(err)));
@@ -174,7 +202,40 @@ class _ShellState extends State<Shell> {
       child: Stack(
         children: [
           if (!state.ready)
-            const Center(child: CircularProgressIndicator())
+            Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const CircularProgressIndicator(),
+                  if (_loadingSlow) ...[
+                    const SizedBox(height: 20),
+                    const Text('Still loading…',
+                        style: TextStyle(fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Startup is taking longer than usual. Check the connection and try again.',
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 14),
+                    FilledButton(
+                      onPressed: () {
+                        setState(() => _loadingSlow = false);
+                        _loadingTimer?.cancel();
+                        _loadingTimer =
+                            Timer(const Duration(seconds: 15), () {
+                          if (mounted &&
+                              !context.read<AppState>().ready) {
+                            setState(() => _loadingSlow = true);
+                          }
+                        });
+                        context.read<AppState>().init();
+                      },
+                      child: const Text('Retry loading'),
+                    ),
+                  ],
+                ],
+              ),
+            )
           else
             Row(
               children: [

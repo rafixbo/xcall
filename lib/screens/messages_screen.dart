@@ -218,9 +218,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
-    final thread = state.threads
-        .where((t) => t.peer == widget.peer)
-        .firstOrNull;
+    final thread = state.findThread(widget.peer);
     final messages = thread?.messages ?? <ChatMsg>[];
     final registered = state.accounts.any(
         (a) => state.regStates[a.id] == RegState.registered);
@@ -243,9 +241,19 @@ class _ConversationScreenState extends State<ConversationScreen> {
           IconButton(
             tooltip: 'Call',
             icon: const Icon(Icons.call, color: XColors.emerald),
-            onPressed: () {
-              Navigator.pop(context);
-              context.read<AppState>().dial(widget.peer);
+            onPressed: () async {
+              // Await the result: previously the error was discarded and
+              // the screen popped with no call and no explanation.
+              final err =
+                  await context.read<AppState>().dial(widget.peer);
+              if (err != null) {
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(SnackBar(content: Text(err)));
+                }
+              } else if (context.mounted) {
+                Navigator.pop(context);
+              }
             },
           ),
         ],
@@ -273,7 +281,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
                       final m = messages[messages.length - 1 - i];
                       final dark =
                           Theme.of(context).brightness == Brightness.dark;
-                      return Align(
+                      final bubble = Align(
                         alignment: m.outgoing
                             ? Alignment.centerRight
                             : Alignment.centerLeft,
@@ -355,6 +363,17 @@ class _ConversationScreenState extends State<ConversationScreen> {
                           ),
                         ),
                       );
+                      // A failed message used to show a yellow icon that
+                      // did nothing on tap — the only recovery was
+                      // retyping the whole message. Tap it for Retry /
+                      // Delete.
+                      if (m.status != MsgStatus.failed || thread == null) {
+                        return bubble;
+                      }
+                      return GestureDetector(
+                        onTap: () => _showFailedActions(context, thread, m),
+                        child: bubble,
+                      );
                     },
                   ),
           ),
@@ -407,6 +426,53 @@ class _ConversationScreenState extends State<ConversationScreen> {
     if (err != null && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
     }
+  }
+
+  void _showFailedActions(
+      BuildContext context, ChatThread thread, ChatMsg msg) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.error_outline, color: Colors.yellow),
+              title: const Text('Message failed to send'),
+              subtitle: Text(msg.body, maxLines: 2),
+            ),
+            ListTile(
+              leading: const Icon(Icons.refresh_rounded),
+              title: const Text('Retry sending'),
+              onTap: () async {
+                final state = context.read<AppState>();
+                Navigator.pop(context);
+                await state.deleteMessage(thread.id, msg.id);
+                final err =
+                    await state.sendMessage(widget.peer, msg.body);
+                if (err != null && context.mounted) {
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(SnackBar(content: Text(err)));
+                }
+              },
+            ),
+            ListTile(
+              leading:
+                  const Icon(Icons.delete_outline, color: XColors.danger),
+              title: const Text('Delete message',
+                  style: TextStyle(color: XColors.danger)),
+              onTap: () async {
+                await context
+                    .read<AppState>()
+                    .deleteMessage(thread.id, msg.id);
+                if (context.mounted) Navigator.pop(context);
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
   }
 }
 

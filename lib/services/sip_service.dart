@@ -120,6 +120,15 @@ class SipService implements SipEngine {
   final Map<String, _AccountSession> _sessions = {};
   final Map<String, ActiveCall> _active = {};
 
+  /// Maps a real sip_ua call id to the provisional ActiveCall handed to the
+  /// UI by makeCall, and back again. The provisional object is THE call
+  /// object for its whole life: AppState.currentCall holds a reference to
+  /// it, so creating a second ActiveCall at CALL_INITIATION (what v1 did)
+  /// stranded the UI on a dead "Calling…" object while the real call lived
+  /// in heldCalls and End did nothing. Fixed in v1.2.
+  final Map<String, ActiveCall> _bySipCallId = {};
+  final Map<String, String> _sipIdOfProvisional = {};
+
   bool get hasAnyAccount => _sessions.isNotEmpty;
   bool get anyRegistered =>
       _sessions.values.any((s) => s.regState == RegState.registered);
@@ -249,6 +258,8 @@ class SipService implements SipEngine {
   }
 
   ActiveCall? _findBySipCall(Call sipCall) {
+    final mapped = sipCall.id == null ? null : _bySipCallId[sipCall.id!];
+    if (mapped != null) return mapped;
     for (final a in _active.values) {
       if (a.id == sipCall.id) return a;
     }
@@ -264,6 +275,32 @@ class SipService implements SipEngine {
           final incoming = sipCall.direction == Direction.incoming;
           final remote = sipCall.remote_identity ?? '';
           final name = sipCall.remote_display_name;
+          if (!incoming) {
+            // Outgoing: reuse the provisional object makeCall() already
+            // handed to the UI — only bind the real sip_ua id to it.
+            // (Never create a second ActiveCall here, and never drop
+            // other outgoing entries: the first leg of an attended
+            // transfer / add-call is a held outgoing call.)
+            ActiveCall? provisional;
+            for (final a in _active.values) {
+              if (a.direction == CallDirection.outgoing &&
+                  a.accountId == session.account.id &&
+                  a.id.startsWith('out-') &&
+                  a.state != ActiveCallState.ended &&
+                  a.state != ActiveCallState.failed) {
+                if (a.remoteNumber == remote || provisional == null) {
+                  provisional = a;
+                  if (a.remoteNumber == remote) break;
+                }
+              }
+            }
+            if (provisional != null && sipCall.id != null) {
+              _bySipCallId[sipCall.id!] = provisional;
+              _sipIdOfProvisional[provisional.id] = sipCall.id!;
+              _cb.onCallState(provisional);
+              break;
+            }
+          }
           final ac = ActiveCall(
             id: sipCall.id ?? _uuid.v4(),
             remoteNumber: remote.isEmpty ? 'Unknown' : remote,
@@ -274,11 +311,6 @@ class SipService implements SipEngine {
             isVideo: !sipCall.voiceOnly,
             callKitId: _uuid.v4(),
           );
-          // Drop the provisional outgoing entry for the same target.
-          if (!incoming) {
-            _active.removeWhere(
-                (k, v) => v.direction == CallDirection.outgoing);
-          }
           _active[ac.id] = ac;
           if (incoming) {
             _cb.onIncomingCall(ac);
@@ -329,6 +361,7 @@ class SipService implements SipEngine {
           existing.endReason = state.cause?.toString();
           _cb.onCallState(existing);
           _active.remove(existing.id);
+          _dropSipMapping(existing);
         }
         break;
       case CallStateEnum.FAILED:
@@ -337,6 +370,7 @@ class SipService implements SipEngine {
           existing.endReason = state.cause?.toString();
           _cb.onCallState(existing);
           _active.remove(existing.id);
+          _dropSipMapping(existing);
         }
         break;
       default:
@@ -344,11 +378,18 @@ class SipService implements SipEngine {
     }
   }
 
+  void _dropSipMapping(ActiveCall ac) {
+    _bySipCallId.removeWhere((_, v) => v.id == ac.id);
+    _sipIdOfProvisional.remove(ac.id);
+  }
+
   Call? _sipCallOf(ActiveCall ac) {
     final session =
         ac.accountId == null ? null : _sessions[ac.accountId!];
     if (session == null) return null;
-    return session.helper.findCall(ac.id);
+    // A provisional id ('out-…') is not a sip_ua id — resolve it first.
+    final realId = _sipIdOfProvisional[ac.id] ?? ac.id;
+    return session.helper.findCall(realId);
   }
 
   @override
@@ -381,7 +422,27 @@ class SipService implements SipEngine {
       _active.remove(ac.id);
       return;
     }
-    _sipCallOf(ac)?.hangup();
+    final sipCall = _sipCallOf(ac);
+    if (sipCall == null) {
+      // No live sip_ua leg (yet): an outgoing provisional whose INVITE
+      // has not been acknowledged. Mark it ended so a late
+      // CALL_INITIATION cannot revive a call the user already ended
+      // (the matcher above skips ended provisionals); sweep it from
+      // _active shortly after in case no event ever arrives for it.
+      if (ac.id.startsWith('out-')) {
+        ac.state = ActiveCallState.ended;
+        _cb.onCallState(ac);
+        final id = ac.id;
+        Timer(const Duration(seconds: 10), () {
+          final still = _active[id];
+          if (still != null && _sipIdOfProvisional[id] == null) {
+            _active.remove(id);
+          }
+        });
+      }
+      return;
+    }
+    sipCall.hangup();
     // ENDED event cleans up _active.
   }
 
@@ -497,6 +558,10 @@ class _Listener implements SipUaHelperListener {
 
   @override
   void registrationStateChanged(RegistrationState state) {
+    // NONE is emitted at helper init and on re-registration churn — it is
+    // not a real state change. Reporting it as "Unknown" used to flip a
+    // green Registered pill (or a Registering… pill) to Unknown.
+    if (state.state == RegistrationStateEnum.NONE) return;
     final RegState mapped = switch (state.state) {
       RegistrationStateEnum.REGISTERED => RegState.registered,
       RegistrationStateEnum.REGISTRATION_FAILED => RegState.failed,

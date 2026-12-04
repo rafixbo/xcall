@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
@@ -109,8 +110,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         if (reg != RegState.registered)
                           _AccountAction(
                             icon: Icons.refresh_rounded,
-                            label: 'Retry',
-                            onTap: () => state.reregisterAccount(a.id),
+                            label: reg == RegState.registering
+                                ? 'Registering…'
+                                : 'Retry',
+                            // While a registration is in flight the button
+                            // is disabled: a second tap used to start a
+                            // parallel engine attempt.
+                            onTap: reg == RegState.registering
+                                ? null
+                                : () => state.reregisterAccount(a.id),
                           ),
                         const SizedBox(width: 8),
                         _AccountAction(
@@ -206,7 +214,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     contentPadding: EdgeInsets.zero,
                     title: const Text('Auto-answer delay'),
                     trailing: DropdownButton<int>(
-                      value: state.autoAnswerDelay,
+                      // Guard: an imported value outside the list used to
+                      // crash Settings on open ("exactly one item").
+                      value: [0, 2, 5, 10, 15].contains(state.autoAnswerDelay)
+                          ? state.autoAnswerDelay
+                          : 5,
                       items: [0, 2, 5, 10, 15]
                           .map((s) => DropdownMenuItem(
                               value: s, child: Text('$s sec')))
@@ -273,7 +285,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   subtitle: const Text(
                       'WebRTC negotiates from Opus, G.722, PCMU, PCMA, iLBC. Your preference is requested first where the stack allows.'),
                   trailing: DropdownButton<String>(
-                    value: state.preferredCodec,
+                    value: ['Opus', 'G.722', 'PCMU', 'PCMA', 'iLBC']
+                            .contains(state.preferredCodec)
+                        ? state.preferredCodec
+                        : 'Opus',
                     items: ['Opus', 'G.722', 'PCMU', 'PCMA', 'iLBC']
                         .map((c) =>
                             DropdownMenuItem(value: c, child: Text(c)))
@@ -346,7 +361,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     contentPadding: EdgeInsets.zero,
                     title: const Text('FCM token'),
                     subtitle: Text(
-                        '${state.push.fcmToken!.substring(0, 24)}… (tap to copy full token)',
+                        '${state.push.fcmToken!.length > 24 ? '${state.push.fcmToken!.substring(0, 24)}…' : state.push.fcmToken!} (tap to copy full token)',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis),
                     trailing: const Icon(Icons.copy),
@@ -465,6 +480,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   subtitle: Text('${fmtTimeAgo(r.time)}\n${r.path}',
                       maxLines: 2),
                   isThreeLine: true,
+                  // Tapping opens actions: copy the file path or delete
+                  // the recording (with confirmation). The list used to
+                  // do nothing at all on tap.
+                  onTap: () => _showRecordingActions(context, state, r),
                 ),
               )),
           const XSectionLabel('Backup & restore'),
@@ -532,8 +551,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setSheetState) {
+      // ListenableBuilder (not StatefulBuilder): the sheet re-renders on
+      // every AppState change, so the pill/reason/log stay live during a
+      // 16 s Test connection instead of looking dead until it finishes —
+      // and there is no setState-after-dispose when the sheet is dragged
+      // away mid-test.
+      builder: (context) => ListenableBuilder(
+        listenable: state,
+        builder: (context, _) {
           final diag = state.diagnostics[account.id];
           final reg = state.regStates[account.id] ?? RegState.unknown;
           final reason = state.regReasons[account.id] ?? '';
@@ -590,24 +615,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ],
                 const SizedBox(height: 16),
                 FilledButton.icon(
-                  onPressed: () async {
-                    final result =
-                        await state.testConnection(account.id);
-                    setSheetState(() {});
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text(result)));
-                    }
-                  },
+                  onPressed: reg == RegState.registering
+                      ? null
+                      : () async {
+                          final result =
+                              await state.testConnection(account.id);
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text(result)));
+                          }
+                        },
                   icon: const Icon(Icons.wifi_find_rounded),
-                  label: const Text('Test connection'),
+                  label: Text(reg == RegState.registering
+                      ? 'Testing…'
+                      : 'Test connection'),
                 ),
                 const SizedBox(height: 8),
                 OutlinedButton.icon(
-                  onPressed: () {
-                    state.reregisterAccount(account.id);
-                    setSheetState(() {});
-                  },
+                  onPressed: reg == RegState.registering
+                      ? null
+                      : () => state.reregisterAccount(account.id),
                   icon: const Icon(Icons.refresh_rounded),
                   label: const Text('Retry registration'),
                 ),
@@ -808,15 +835,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
               : ListView(
                   shrinkWrap: true,
                   children: devices
-                      .map((d) => ListTile(
-                            leading: Icon(d.kind == 'audioinput'
-                                ? Icons.mic
-                                : Icons.volume_up),
-                            title: Text(d.label.isEmpty
-                                ? '(unnamed device)'
-                                : d.label),
-                            subtitle: Text(d.kind ?? ''),
-                          ))
+                      .map((d) {
+                        final isMic = d.kind == 'audioinput';
+                        final selected = isMic
+                            ? state.selectedMicId == d.deviceId
+                            : state.selectedSpeakerId == d.deviceId;
+                        return ListTile(
+                          leading: Icon(isMic
+                              ? Icons.mic
+                              : Icons.volume_up),
+                          title: Text(d.label.isEmpty
+                              ? '(unnamed device)'
+                              : d.label),
+                          subtitle: Text(
+                              isMic ? 'Microphone' : 'Speaker / output'),
+                          trailing: selected
+                              ? const Icon(Icons.check,
+                                  color: XColors.emerald)
+                              : null,
+                          onTap: () async {
+                            // Actually select the device — previously the
+                            // list had no onTap at all, so nothing was
+                            // ever picked or saved.
+                            try {
+                              if (isMic) {
+                                state.selectedMicId = d.deviceId;
+                                await Helper.selectAudioInput(d.deviceId);
+                              } else {
+                                state.selectedSpeakerId = d.deviceId;
+                                await Helper.selectAudioOutput(d.deviceId);
+                              }
+                            } catch (_) {}
+                            await state.saveSettings();
+                            if (context.mounted) {
+                              Navigator.pop(context);
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                      content: Text(
+                                          '${isMic ? 'Microphone' : 'Speaker'} set to ${d.label.isEmpty ? '(unnamed device)' : d.label}')));
+                            }
+                          },
+                        );
+                      })
                       .toList(),
                 ),
         ),
@@ -825,6 +885,63 @@ class _SettingsScreenState extends State<SettingsScreen> {
               onPressed: () => Navigator.pop(context),
               child: const Text('Close')),
         ],
+      ),
+    );
+  }
+
+  void _showRecordingActions(
+      BuildContext context, AppState state, RecordingEntry r) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text(r.peer),
+              subtitle: Text(r.path, maxLines: 2),
+            ),
+            ListTile(
+              leading: const Icon(Icons.copy),
+              title: const Text('Copy file path'),
+              onTap: () async {
+                await Clipboard.setData(ClipboardData(text: r.path));
+                if (context.mounted) {
+                  Navigator.pop(context);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Path copied')));
+                }
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete_outline, color: XColors.danger),
+              title: const Text('Delete recording',
+                  style: TextStyle(color: XColors.danger)),
+              onTap: () async {
+                final ok = await showDialog<bool>(
+                  context: context,
+                  builder: (context) => AlertDialog(
+                    title: const Text('Delete recording?'),
+                    content: Text('Delete the recording with ${r.peer}?'),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.pop(context, false),
+                          child: const Text('Cancel')),
+                      FilledButton(
+                          onPressed: () => Navigator.pop(context, true),
+                          child: const Text('Delete')),
+                    ],
+                  ),
+                );
+                if (ok == true) {
+                  await state.deleteRecording(r.path);
+                  if (context.mounted) Navigator.pop(context);
+                }
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
       ),
     );
   }
@@ -879,7 +996,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 Navigator.pop(context);
                 ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                     content: Text(err ??
-                        'Backup imported. Re-enter account passwords.')));
+                        'Backup imported. Accounts with a saved password on this device are registering; re-enter passwords where asked.')));
               }
             },
             child: const Text('Import')),
@@ -895,28 +1012,31 @@ class _AccountAction extends StatelessWidget {
       {required this.icon, required this.label, required this.onTap});
   final IconData icon;
   final String label;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
+    final enabled = onTap != null;
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(20),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
         decoration: BoxDecoration(
-          color: XColors.emerald.withValues(alpha: 0.12),
+          color: XColors.emerald.withValues(alpha: enabled ? 0.12 : 0.05),
           borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: XColors.emerald.withValues(alpha: 0.35)),
+          border: Border.all(color: XColors.emerald.withValues(alpha: enabled ? 0.35 : 0.15)),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 15, color: XColors.emerald),
+            Icon(icon,
+                size: 15,
+                color: XColors.emerald.withValues(alpha: enabled ? 1 : 0.45)),
             const SizedBox(width: 5),
             Text(label,
-                style: const TextStyle(
-                    color: XColors.emerald,
+                style: TextStyle(
+                    color: XColors.emerald.withValues(alpha: enabled ? 1 : 0.45),
                     fontWeight: FontWeight.w700,
                     fontSize: 12)),
           ],
@@ -979,14 +1099,10 @@ class _AccountEditorScreenState extends State<AccountEditorScreen> {
 
   void _applyTransportDefault(String transport) {
     // Sensible ports per transport, so a new account is never left on a
-    // stale port from another transport.
-    if (transport == 'UDP' && _account.port == 8089) {
-      _account.port = 5060;
-      _port.text = '5060';
-    } else if (transport == 'TLS' && _account.port == 5060) {
-      _account.port = 5061;
-      _port.text = '5061';
-    }
+    // stale port from another transport (e.g. TLS 5061 → UDP kept 5061
+    // and registration failed against the wrong port).
+    _account.port = SipAccount.defaultPortFor(transport);
+    _port.text = _account.port.toString();
   }
 
   @override
@@ -1074,18 +1190,23 @@ class _AccountEditorScreenState extends State<AccountEditorScreen> {
           ),
           const SizedBox(height: 12),
           DropdownButtonFormField<String>(
-            initialValue: _account.transport,
+            initialValue:
+                SipAccount.isKnownTransport(_account.transport)
+                    ? _account.transport
+                    : 'WSS',
             decoration: const InputDecoration(
                 labelText: 'Transport', border: OutlineInputBorder()),
             items: const [
               DropdownMenuItem(
                   value: 'WSS', child: Text('WSS — WebSocket Secure')),
               DropdownMenuItem(
-                  value: 'UDP', child: Text('UDP — raw SIP (Android)')),
+                  value: 'UDP',
+                  child: Text('UDP — raw SIP (native Linphone)')),
               DropdownMenuItem(
                   value: 'TCP', child: Text('TCP — raw SIP over TCP')),
               DropdownMenuItem(
-                  value: 'TLS', child: Text('TLS — encrypted SIP (Android)')),
+                  value: 'TLS',
+                  child: Text('TLS — encrypted SIP (native Linphone)')),
             ],
             onChanged: (v) {
               if (v == null) return;
@@ -1172,13 +1293,26 @@ class _AccountEditorScreenState extends State<AccountEditorScreen> {
               if (_account.displayName.trim().isEmpty) {
                 _account.displayName = _account.username;
               }
+              if (_account.port < 1 || _account.port > 65535) {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                    content: Text('Port must be between 1 and 65535.')));
+                return;
+              }
               // When editing and the password field is empty, keep the
               // stored password instead of clearing it.
               final state = context.read<AppState>();
+              final String? err;
               if (!isNew && _password.text.isEmpty) {
-                await state.addOrUpdateAccountKeepPassword(_account);
+                err = await state.addOrUpdateAccountKeepPassword(_account);
               } else {
-                await state.addOrUpdateAccount(_account, _password.text);
+                err = await state.addOrUpdateAccount(_account, _password.text);
+              }
+              if (err != null) {
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(SnackBar(content: Text(err)));
+                }
+                return;
               }
               if (context.mounted) Navigator.pop(context);
             },

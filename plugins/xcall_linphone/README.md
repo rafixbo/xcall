@@ -32,7 +32,11 @@ official sources (CI does this automatically, see
 3. **Import libs** — the app ships no `.lib` files, so generate them from
    the DLL exports with MSVC `dumpbin /exports` + `lib /def:... /machine:x64`
    into `<xcall-repo>/windows/linphone-sdk/lib/liblinphone.lib` and
-   `bctoolbox.lib`.
+   `bctoolbox.lib`. Do NOT parse the dumpbin text output — two CI runs
+   produced 0 matches from it. Instead use the helper in this folder,
+   which reads the PE export table directly:
+   `python windows/gen_import_lib.py <path-to-dll> <out.def>`, then
+   `lib /def:<out.def> /out:<lib> /machine:x64`.
 
 Or set the `LINPHONE_SDK_DIR` environment variable to an already-assembled
 SDK directory with the same `include/`, `lib/`, `bin/` layout.

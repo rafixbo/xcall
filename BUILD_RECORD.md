@@ -351,3 +351,182 @@ Evaluated in order:
 - Native calls are audio-only; video needs a WSS account.
 - Windows speaker toggle is a no-op (no earpiece; system default output).
 - The plugin is AGPL-3.0 (Linphone SDK) — noted in README.
+
+### Error sweep (Rafi: "ar onek error ache") — 24 screens-audit defects + 6 service findings, all fixed in commit 5990213
+- Audit method: two read-only code-review audits (screens/UI + services)
+  over every screen/flow on both platforms, verified in code before
+  fixing. Rafi sent no screenshots or error texts, so this sweep is
+  code-review + static analysis only — anything he sees that is not
+  listed here is still unexamined.
+- **Fixed, screens audit (24):**
+  - A1 Settings crash on short/empty FCM token (substring guard).
+  - A2 Settings/Account Editor crash on imported dropdown values outside
+    the lists (autoAnswerDelay/codec/transport validation + fallbacks).
+  - A3 Diagnostics crash if dismissed during Test connection (now
+    ListenableBuilder on AppState; sheet live-updates, no setState
+    after dispose).
+  - A4 fromJson hard casts crash on wrong JSON types (defensive
+    _asInt/_asBool/_asString parsing everywhere).
+  - A5 Recents export had no error handling (try/catch + SnackBar).
+  - B1 Startup spinner had no timeout/error (15s "Still loading…" +
+    Retry re-running init()).
+  - B2 Ended/failed call reason never visible (call kept on screen 3.5s).
+  - B3 Imported backup never registered (import now starts registration
+    for accounts with a stored password).
+  - B4 Video call showed no timer/status ("Connecting video…" state).
+  - B5 Remote video black box on renderer failure (error tile + Retry).
+  - B6 Same person, different number format = duplicate threads
+    (canonicalNumber: 880… → 0…).
+  - B7 Lists blank up to ~1s (stagger capped at 8 × 45ms).
+  - C1 "Call" from a conversation silently did nothing on failure
+    (error SnackBar, pop only on success).
+  - C2 Incoming-call "Message" button never messaged (now opens the
+    conversation after declining).
+  - C3 In-call "Video" was a dead button with a SnackBar (now disabled
+    with an honest explanation).
+  - C4 "Merge" looked disabled but was still tappable (disabled taps now
+    show the reason; merge needs a server bridge — v2).
+  - C5 Record SnackBar inverted (wasRecording captured before the await).
+  - C6 Windows mic/speaker picker picked nothing (onTap applies via
+    Helper.selectAudioInput/Output + saves + checkmark).
+  - C7 Recordings list was dead (tap → Copy path / Delete sheet).
+  - C8 Add-contact Save silently did nothing on empty fields (SnackBar).
+  - C9 Delete contact had no confirmation (confirm dialog added).
+  - C10 "Load phone contacts" was dead/misleading on Windows (hidden on
+    Windows; permission-denied message on mobile).
+  - C11 Recents export gave an unopenable path (SnackBarAction "Copy
+    path").
+  - C12 Blind transfer with empty number silently did nothing
+    (validation + guards).
+  - C13 Failed message could not be retried (tap → Retry / Delete sheet).
+  - C14 "Complete transfer" appeared whenever any call was held (now
+    only while transferInProgress).
+  - D1 DND banner overflow on narrow phones (Expanded).
+  - D2 Top account chip overflow (Flexible + ellipsis).
+  - D3 Account picker sheet overflow with many accounts (scrollable).
+  - D4 Call screens overflow on short/landscape windows (scrollable
+    min-height layout).
+  - D5 Stale "Android only" transport labels (now "native Linphone").
+  - D6 Transport switch left stale ports (defaultPortFor on every
+    transition).
+  - D7 "Missed (N)" count disagreed with the Missed list (counts all).
+  - D8 WSS endpoint ignored the custom server host (uses effectiveHost).
+    The audit's TCP-label claim was checked and is WRONG: sip_ua TCP is
+    a raw TCP transport, so the label stays.
+  - D9 Port field accepted impossible values (1–65535 validation).
+  - D10 Presence always "Unknown" with a permanent grey dot (text + dot
+    removed; presence needs server BLF — v2).
+  - D11 List tiles flush against the screen edge (16px padding).
+  - SlideToAnswer clamp threw on tracks narrower than 72px (maxDx ≥ 0).
+- **Fixed, service layer (6):**
+  - S1 sip_ua outgoing calls stranded the UI on "Calling…" forever
+    (provisional ↔ real sip-id mapping; real leg no longer hidden in
+    held calls; attended-transfer leg no longer wiped).
+  - S2 One corrupt stored key aborted loading of ALL settings
+    (per-key try/catch).
+  - S3 testConnection/reregister threw StateError if the account was
+    deleted (firstOrNull guards).
+  - S4 dial() exception propagated uncaught (try/catch → error string).
+  - S6 RegistrationStateEnum.NONE (emitted at helper init) flipped the
+    pill to "Unknown" (ignored).
+- **Android reg button ("Phone a reg button ei kaj kore na") — root
+  causes found in code + flutter_phone_lib 1.0.17 source:**
+  - The 15s watchdog was armed only AFTER `await _lib.start(...)`
+    returned — a hanging start left "Registering…" forever with no
+    timeout. Fixed in BOTH native backends (Android + Windows): the
+    watchdog is armed BEFORE the hangable awaits.
+  - Retry did not stop the previous native session for the same account,
+    so a failed core was re-used. Fixed: clean stop-first re-register
+    (unless a native call is live).
+  - Concurrent Retry taps could start parallel engine attempts
+    (per-account in-flight guards in both backends + AppState).
+  - reregister/test/add-account could throw out of fire-and-forget call
+    sites → silent death, button looks dead. All made total
+    (try/catch → Failed state + reason + Diagnostics log line).
+  - _writePassword swallowed secure-storage failures — a failed store
+    made every registration say "No password saved" and Retry look
+    dead. Now returns bool with read-back verification; save failures
+    surface at save time.
+  - Tap itself verified live: the inner _AccountAction InkWell wins
+    over the outer card InkWell; XCallApplication calls
+    startPhoneLib in onCreate and is registered in the manifest.
+  - If the account/password only exists on Windows, the app now says
+    so plainly: "No password saved on this device — edit the account
+    and enter its password. Accounts and passwords do not sync between
+    phone and PC."
+  - **Rafi's Android test:** Settings → amarip.net card → Retry → pill
+    must flip to "Registering…" immediately, then within 15s show
+    Registered, or Failed with a reason (401 = wrong password;
+    "No password saved on this device" = re-enter the password on the
+    phone). If it still does nothing, report exactly what the
+    pill/reason shows.
+- **Windows CI fix (commit 5990213):** run 47350055696 failed compiling
+  the plugin — winsock.h (pulled by windows.h) vs winsock2.h (pulled by
+  belle-sip) struct redefinitions (C2011/C2220). Fixed with
+  WIN32_LEAN_AND_MEAN + NOMINMAX compile definitions on the plugin
+  target in plugins/xcall_linphone/windows/CMakeLists.txt. The SDK
+  download retry (commit 24777bd) worked: attempt 1 succeeded this run.
+- **Windows CI fix (commit 875673b):** run 47352912783 failed on MSVC
+  C4996 (`snprintf` flagged deprecated, /WX → C2220). Fixed with
+  _CRT_SECURE_NO_WARNINGS (the call is bounds-checked).
+- **Windows CI — the 32-bit SDK (commit 2c9e2a0):** run 47355104133
+  linked nothing — 53x LNK2019, all `__imp_linphone_*` /
+  `__imp_bctbx_*`. Root cause, PROVEN by inspecting the SDK locally
+  (PE machine type + archive symbol table): the official Desktop SDK
+  zip `linphone-sdk-Desktop-5.3.19.zip` is **32-bit only** (i386
+  `.lib`/`.dll`, symbols with the 32-bit leading underscore, e.g.
+  `__imp__linphone_call_ref`). Flutter Windows builds are x64-only, so
+  no 32-bit `.lib` can ever link. There is no x64 Desktop SDK zip.
+  Checked and rejected: the `LinphoneSDK` NuGet package (5.1.74-pre.1)
+  has NO C headers at all and its only x64 binaries are UWP builds
+  (`lib/uap10.0/x64/`, Store app container — not linkable into a
+  desktop app); MSYS2 has no linphone/pjsip package; the 5.3.4 app
+  installer is NSIS and the Linux 7z build cannot extract it (the
+  Windows 7z build / silent install is the CI path instead).
+  **Fix:** CI assembles an x64 SDK from two official sources — headers
+  from the 5.3.19 SDK zip (`include/` only; its `lib/`+`bin/` are
+  32-bit and are NOT used) and x64 DLLs from the Linphone 5.3.4 desktop
+  app installer (`Linphone-5.3.4-win64.exe`, same 5.3.x era as the
+  headers — minimal version skew), extracted with 7z with a silent-install
+  (`/S /D=`) fallback. MSVC import libs are generated in CI from the DLL
+  exports (`dumpbin /exports` → `.def` → `lib /machine:x64`), since the
+  app ships no `.lib` files; the DLL dependency closure is walked with
+  `dumpbin /dependents` and copied. The plugin CMake now also links
+  `bctoolbox.lib` (the plugin calls `bctbx_list_append/free`). Verified
+  locally that the 32-bit DLL exports all 52 C functions the plugin
+  uses (7,991 exports), so the same-source x64 DLL will too; CI asserts
+  the x64 machine type + key exports before generating the libs.
+  The old cache key `linphone-sdk-5.3.19` is replaced by
+  `linphone-x64-5.3.4`. PJSIP-via-vcpkg remains the fallback if the
+  installer route fails in CI.
+- **Windows CI — empty import libs (commit e0684f8):** run 47361240483
+  got FURTHER — 7z extraction worked on the runner, the DLL is x64
+  (15.7 MB), 47 DLLs bundled — but the `.def` parsing matched **0
+  exports**, so `lib.exe` wrote 1.5 KB empty `.lib` files and linking
+  failed with the same 53 LNK2019s. The regex itself is sound (verified
+  locally against real dumpbin-style lines); the `foreach + -match`
+  form silently matched nothing in that script, while `Select-String`
+  on the same dumpbin output works (the export checks and the
+  `/dependents` walk already use it). Fix: parse exports with
+  `Select-String`, fail if <100 names are found, verify the generated
+  `.lib` contains a known `__imp_` symbol, bump the cache key to
+  `linphone-x64-5.3.4-v2` (the old key had cached the empty libs), and
+  require a >100 KB `liblinphone.lib` for a cache hit.
+- **Windows CI — dumpbin text parsing abandoned (next commit):** run
+  47364547554 ALSO parsed 0 exports, this time with `Select-String`
+  and the same regex — so the failure is not the PowerShell form, the
+  `dumpbin /exports` text format itself does not match the assumed
+  `ordinal hint RVA name` layout for this DLL (the substring checks
+  prove the names ARE in the output). Fix: abandon dumpbin text
+  parsing entirely. New helper
+  `plugins/xcall_linphone/windows/gen_import_lib.py` reads the PE
+  export table directly and writes the `.def` file; validated locally
+  against the 32-bit SDK DLL (3,590 C exports for liblinphone incl.
+  all key functions, 373 for bctoolbox). The CI fetch step is now
+  idempotent — headers/DLLs fetched only when missing, import libs
+  (re)generated whenever missing or too small — so a cache holding
+  good DLLs but empty `.lib`s heals itself without re-downloading.
+- **Not reproduced:** nothing from Rafi's side arrived (no screenshots,
+  no exact error texts), so there is no "could not reproduce" list from
+  live reports — every defect above was found in code review and fixed
+  there. If his screenshots show something else, it is a new item.

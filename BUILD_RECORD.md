@@ -30,9 +30,43 @@
   → artifact `xcall-android-apk-v1`
 - Job `windows` (windows-latest): analyze + Windows release build, zipped
   → artifact `xcall-windows-v1`
-- CI run: _fill after push_
-- APK: _fill after CI green (path, size, sha256, apksigner result)_
-- Windows zip: _fill after CI green (path, size, sha256)_
+- **CI run: 47334904198 — GREEN (both jobs)**
+  https://github.com/rafixbo/xcall/actions/runs/47334904198
+  - Android APK job: 11m20s · Windows job: 6m25s
+  - Head commit: 8d1b560 (Android: compileSdk 37 + desugaring)
+- **Fixes needed to get green (3 runs):**
+  1. Run 47333091824 failed at `flutter analyze`: CI's floating stable was
+     Flutter 3.50.1, which deprecates `package:flutter/material.dart` and
+     fails analyze on info-level lints. Fixed by pinning Flutter 3.47.6
+     (the locally verified version) + `flutter analyze --no-fatal-infos`.
+  2. Run 47333617033: Windows green, Android failed at
+     `:app:checkReleaseAarMetadata` — flutter_local_notifications 23.x
+     requires compileSdk 37 (Flutter 3.47 defaults to 36). Fixed with the
+     proven compileSdk 37 + core library desugaring fix (same as Shikho,
+     2026-11-13).
+  3. Run 47334904198 — green.
+- **APK (verified with apksigner + aapt2):**
+  - `app-release.apk` (universal): 96,699,303 B (92.2 MB)
+    sha256 `3794596484bf1bb96afc1bf5dec3da6c8f6a9184a1bd059c6df4dc6c58abaa13`
+  - `app-arm64-v8a-release.apk`: 35,036,666 B (33.4 MB)
+    sha256 `ed6d0007bd306c05d4f850e9d685483e894dd16a952632a5bd7917a5d0cba439`
+  - `app-armeabi-v7a-release.apk`: 27,192,384 B (25.9 MB)
+    sha256 `d2ad6e37768b944389c77a0a76eadb8a2e7635f75bf85c77fdccf027f28598fc`
+  - `app-x86_64-release.apk`: 40,452,235 B (38.6 MB)
+    sha256 `1893e9ca36811f26f2a99f1ee77f0f29017ba756b434d4bfd365760baf0cbe6e`
+  - aapt2: package `com.rafixbo.xcall`, versionCode 2001 (arm64 split),
+    versionName `1.0.0`, label `XCALL`, compileSdk 37
+  - apksigner: v2 signature verified, 1 signer (debug key — CI has no
+    release keystore; add one before any store/distribution signing)
+  - Local path: ~/workspace/xcall/artifacts/xcall-android-apk-v1/
+- **Windows zip (verified by listing):**
+  - `xcall-windows-v1.zip`: 23,168,637 B (22.1 MB)
+    sha256 `4726345cf2431814927b84a47a3585be077d417dada47d97fbd398bdbc41f03e`
+  - Contains `xcall.exe` (849,408 B) + flutter_windows.dll + data/
+  - Local path: ~/workspace/xcall/artifacts/xcall-windows-v1/
+- Download links (GitHub artifacts, need a GitHub login):
+  https://github.com/rafixbo/xcall/actions/runs/47334904198
+  (artifacts: xcall-android-apk-v1, xcall-windows-v1)
 
 ## What was tested
 - Headless only: analyze + unit smoke test + CI builds.

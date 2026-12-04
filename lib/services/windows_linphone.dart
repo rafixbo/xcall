@@ -25,6 +25,8 @@ class WindowsLinphoneBackend {
 
   Timer? _pollTimer;
   Timer? _regTimer;
+  Timer? _hangupFallbackTimer;
+  String? _hangupFallbackId;
   String? _activeAccountId;
   SipAccount? _activeAccount;
   RegState _lastRegState = RegState.unknown;
@@ -81,6 +83,14 @@ class WindowsLinphoneBackend {
     _regTimer = Timer(const Duration(seconds: 15), () {
       if (_activeAccountId == account.id &&
           _lastRegState == RegState.registering) {
+        // The timeout must actually end the attempt (audit S4): mark
+        // it failed, stop polling, and unregister the core — otherwise
+        // a late `ok` event flipped the account to Registered after
+        // Diagnostics said Failed, and the poll ran forever.
+        _lastRegState = RegState.failed;
+        _pollTimer?.cancel();
+        _pollTimer = null;
+        unawaited(XCallLinphone.unregister().catchError((_) {}));
         _cb.onRegistration(account.id, RegState.failed,
             'No registration response from ${account.attemptedEndpoint} in 15s. '
             'A wrong password usually answers 401 quickly — silence usually means '
@@ -113,8 +123,11 @@ class WindowsLinphoneBackend {
   }
 
   Future<void> stopAccount(String accountId) async {
-    _regTimer?.cancel();
+    // Only cancel the registration timer when THIS account is the live
+    // one (audit S5): stopping/deleting account A used to cancel
+    // account B's 15 s backstop, leaving B on "Registering…" forever.
     if (_activeAccountId == accountId) {
+      _regTimer?.cancel();
       _activeAccountId = null;
       _activeAccount = null;
       _byId.clear();
@@ -134,6 +147,7 @@ class WindowsLinphoneBackend {
   void dispose() {
     _pollTimer?.cancel();
     _regTimer?.cancel();
+    _hangupFallbackTimer?.cancel();
   }
 
   Future<void> _pollEvents() async {
@@ -144,14 +158,25 @@ class WindowsLinphoneBackend {
     } catch (_) {
       return;
     }
+    // One malformed event must not kill the whole 250 ms batch (audit
+    // C4): a throw used to drop every later event, including `ended`.
     for (final e in events) {
-      _handleEvent(e);
+      try {
+        _handleEvent(e);
+      } catch (_) {}
     }
   }
 
   void _handleEvent(Map<String, dynamic> e) {
     final accountId = _activeAccountId;
     if (accountId == null) return;
+    // Ignore stale events for an account that is no longer live (audit
+    // S6): a late `registration: failed` for account A used to cancel
+    // account B's timer and mark B failed. The native side sends
+    // accountId on registration/call events; events without one are
+    // accepted (older plugin builds did not send it).
+    final eventAccount = e['accountId'] as String?;
+    if (eventAccount != null && eventAccount != accountId) return;
     final type = e['type'] as String? ?? '';
     switch (type) {
       case 'registration': {
@@ -159,6 +184,9 @@ class WindowsLinphoneBackend {
         final reason = e['reason'] as String? ?? '';
         switch (state) {
           case 'ok':
+            // A late `ok` after the 15 s timeout already failed the
+            // attempt must not resurrect the account (audit S4).
+            if (_lastRegState == RegState.failed) break;
             _lastRegState = RegState.registered;
             _regTimer?.cancel();
             _cb.onRegistration(accountId, RegState.registered,
@@ -210,12 +238,13 @@ class WindowsLinphoneBackend {
         break;
       }
       case 'message_failed': {
-        // Outgoing SIP MESSAGE failed at the native layer; the send
-        // was already reported as accepted, so log it via transport.
+        // Outgoing SIP MESSAGE failed at the native layer — flip the
+        // message to failed in the thread (audit F3) instead of leaving
+        // it marked "Sent" forever.
         final target = e['target'] as String? ?? '';
         final reason = e['reason'] as String? ?? '';
-        _cb.onTransport(accountId,
-            'SIP MESSAGE to $target failed: ${reason.isEmpty ? 'native error' : reason}');
+        _cb.onMessageFailed(accountId, target,
+            reason.isEmpty ? 'native error' : reason);
         break;
       }
       default:
@@ -226,9 +255,16 @@ class WindowsLinphoneBackend {
   void _handleCallEvent(Map<String, dynamic> e) {
     final accountId = _activeAccountId;
     if (accountId == null) return;
+    // The native id arrives as a JSON number; coerce defensively
+    // (audit C4) instead of dropping non-int ids silently.
     final rawId = e['callId'];
-    if (rawId is! int) return;
-    final id = _nativeId(rawId);
+    final intId = rawId is int
+        ? rawId
+        : rawId is num
+            ? rawId.toInt()
+            : int.tryParse(rawId.toString());
+    if (intId == null) return;
+    final id = _nativeId(intId);
     final state = e['state'] as String? ?? '';
     final remote = e['remote'] as String? ?? '';
     final displayName = e['displayName'] as String? ?? '';
@@ -286,6 +322,11 @@ class WindowsLinphoneBackend {
         call.state == ActiveCallState.failed) {
       _byId.remove(id);
       if (_outgoingProvisional?.id == id) _outgoingProvisional = null;
+      // The native `ended` arrived — the hangup fallback is not needed.
+      if (_hangupFallbackId == id) {
+        _hangupFallbackTimer?.cancel();
+        _hangupFallbackId = null;
+      }
     }
   }
 
@@ -300,6 +341,14 @@ class WindowsLinphoneBackend {
   Future<ActiveCall?> makeCall(String accountId, String target,
       {bool video = false}) async {
     if (!isSupported) return null;
+    // A call goes out on the LIVE native account's identity (audit R1):
+    // dialling account B while A is live used to place the call on A,
+    // or on `sip:…@` (empty domain) when no account was live.
+    if (accountId != _activeAccountId) {
+      _cb.onTransport(accountId,
+          'Cannot place a call on this account — the live UDP/TLS account is ${_activeAccount?.username ?? 'another one'}; only one native account can be live at a time.');
+      return null;
+    }
     final dest = _normalizeTarget(target);
     int nativeId;
     try {
@@ -339,90 +388,124 @@ class WindowsLinphoneBackend {
     try {
       await XCallLinphone.hangup(id);
     } catch (_) {}
-    _byId.remove(ac.id);
-    if (_outgoingProvisional?.id == ac.id) _outgoingProvisional = null;
+    // Do NOT remove the call from _byId here (audit S2): the `ended`
+    // event is what clears the call screen, adds the recent and ends
+    // CallKit. Removing early orphaned the call — the screen stayed up
+    // after a successful hangup. Fallback: if no `ended`/`failed`
+    // event arrives in 3 s, end the UI object ourselves.
+    _hangupFallbackTimer?.cancel();
+    _hangupFallbackId = ac.id;
+    _hangupFallbackTimer = Timer(const Duration(seconds: 3), () {
+      final call = _byId[ac.id] ?? _outgoingProvisional;
+      if (call != null &&
+          call.state != ActiveCallState.ended &&
+          call.state != ActiveCallState.failed) {
+        call.state = ActiveCallState.ended;
+        _cb.onCallState(call);
+        _byId.remove(ac.id);
+        if (_outgoingProvisional?.id == ac.id) _outgoingProvisional = null;
+      }
+      _hangupFallbackId = null;
+    });
   }
 
-  void muteCall(ActiveCall ac, bool mute) {
-    ac.muted = mute;
+  Future<bool> muteCall(ActiveCall ac, bool mute) async {
     if (ac.isDemo) {
+      ac.muted = mute;
       _cb.onCallState(ac);
-      return;
+      return true;
     }
     try {
-      unawaited(XCallLinphone.setMuted(mute));
-    } catch (_) {}
+      await XCallLinphone.setMuted(mute);
+    } catch (_) {
+      return false;
+    }
+    // Only report muted once the engine accepted it (audit F4).
+    ac.muted = mute;
+    return true;
   }
 
-  void holdCall(ActiveCall ac, bool hold) {
+  Future<bool> holdCall(ActiveCall ac, bool hold) async {
     if (ac.isDemo) {
       ac.held = hold;
       ac.state = hold ? ActiveCallState.held : ActiveCallState.connected;
       _cb.onCallState(ac);
-      return;
+      return true;
     }
     final id = _nativeIdOf(ac);
-    if (id == null) return;
+    if (id == null) return false;
+    try {
+      await XCallLinphone.hold(id, hold);
+    } catch (_) {
+      return false;
+    }
     ac.held = hold;
     ac.state = hold ? ActiveCallState.held : ActiveCallState.connected;
-    try {
-      unawaited(XCallLinphone.hold(id, hold));
-    } catch (_) {}
     _cb.onCallState(ac);
+    return true;
   }
 
-  void sendDtmf(ActiveCall ac, String tone) {
-    if (ac.isDemo) return;
+  Future<bool> sendDtmf(ActiveCall ac, String tone) async {
+    if (ac.isDemo) return false;
     final id = _nativeIdOf(ac);
-    if (id == null) return;
+    if (id == null) return false;
     try {
-      unawaited(XCallLinphone.sendDtmf(id, tone));
-    } catch (_) {}
-  }
-
-  void blindTransfer(ActiveCall ac, String target) {
-    if (ac.isDemo) return;
-    final id = _nativeIdOf(ac);
-    if (id == null) return;
-    try {
-      unawaited(XCallLinphone.transfer(id, _normalizeTarget(target)));
-    } catch (_) {}
-  }
-
-  /// Attended transfer: the held call is the transferer, the connected
-  /// call is the transfer target.
-  Future<void> completeAttendedTransfer() async {
-    ActiveCall? held;
-    ActiveCall? connected;
-    for (final c in _byId.values) {
-      if (c.state == ActiveCallState.held && held == null) held = c;
-      if (c.state == ActiveCallState.connected && connected == null) {
-        connected = c;
-      }
+      await XCallLinphone.sendDtmf(id, tone);
+      return true;
+    } catch (_) {
+      return false;
     }
-    if (held == null || connected == null) return;
+  }
+
+  Future<bool> blindTransfer(ActiveCall ac, String target) async {
+    if (ac.isDemo) return false;
+    if (ac.accountId != _activeAccountId) return false;
+    final id = _nativeIdOf(ac);
+    if (id == null) return false;
+    try {
+      await XCallLinphone.transfer(id, _normalizeTarget(target));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Attended transfer with the two legs passed explicitly by AppState
+  /// (audit R3): scanning _byId for "a held + a connected call" could
+  /// transfer the wrong pair when a stale provisional was in the map.
+  /// Returns false when either leg is missing or the native call fails
+  /// (audit F2 — the old void version reported success either way).
+  Future<bool> completeAttendedTransfer(
+      ActiveCall held, ActiveCall connected) async {
     final first = _nativeIdOf(held);
     final second = _nativeIdOf(connected);
-    if (first == null || second == null) return;
+    if (first == null || second == null) return false;
     try {
       await XCallLinphone.completeAttendedTransfer(first, second);
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
-  void setSpeaker(ActiveCall ac, bool on) {
-    ac.speaker = on;
+  Future<bool> setSpeaker(ActiveCall ac, bool on) async {
     // Windows has no earpiece: audio already goes to the system default
     // output device. The native side records success so the toggle
     // stays in sync; see README.
     try {
-      unawaited(XCallLinphone.setSpeaker(on));
-    } catch (_) {}
+      await XCallLinphone.setSpeaker(on);
+    } catch (_) {
+      return false;
+    }
+    ac.speaker = on;
     _cb.onCallState(ac);
+    return true;
   }
 
   Future<bool> sendSipMessage(
       String accountId, String target, String body) async {
     if (!isSupported) return false;
+    if (accountId != _activeAccountId) return false;
     try {
       return await XCallLinphone.sendMessage(_normalizeTarget(target), body);
     } catch (_) {

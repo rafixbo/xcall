@@ -216,7 +216,11 @@ jobs:
           # Absolute path: the plugin's CMake cannot rely on a relative
           # path (Flutter symlinks plugins into windows/flutter/ephemeral).
           LINPHONE_SDK_DIR: ${{ github.workspace }}\windows\linphone-sdk
-        run: flutter build windows --release
+        # --verbose: the stock `flutter build windows` output hides the
+        # inner cmake/MSBuild error text (run 47372637475 failed at the
+        # INSTALL target with no visible cause). Verbose prints the
+        # cmake_install error so the next failure names itself.
+        run: flutter build windows --release --verbose
       - name: Verify Windows bundle (Linphone DLLs present)
         shell: pwsh
         run: |

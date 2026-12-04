@@ -66,6 +66,7 @@ class SipCallbacks {
     required this.onIncomingCall,
     required this.onCallState,
     required this.onMessage,
+    required this.onMessageFailed,
     required this.onMwi,
     required this.onTransport,
   });
@@ -75,6 +76,10 @@ class SipCallbacks {
   final void Function(ActiveCall call) onIncomingCall;
   final void Function(ActiveCall call) onCallState;
   final void Function(String accountId, String from, String body) onMessage;
+  // A SIP MESSAGE the native engine later reports as failed delivery
+  // for (v1.2 services audit F3: it used to stay "Sent" forever).
+  final void Function(String accountId, String target, String reason)
+      onMessageFailed;
   final void Function(String accountId, bool hasVoicemail, int unread) onMwi;
   final void Function(String accountId, String info) onTransport;
 }
@@ -88,6 +93,10 @@ class _AccountSession {
   String regReason = '';
   String? password;
   Timer? regTimer; // 15s registration timeout — never hang on Registering…
+  // Set when the 15 s timeout fires: the helper is stopped, and any late
+  // REGISTERED event from it is ignored (v1.2 services audit S14 — the
+  // account used to flip to Registered after Diagnostics said Failed).
+  bool regDead = false;
 }
 
 /// Common surface of the two SIP engines so AppState can route a call or
@@ -100,11 +109,17 @@ abstract class SipEngine {
       {bool video = false});
   Future<void> answerCall(ActiveCall ac);
   Future<void> hangupCall(ActiveCall ac);
-  void muteCall(ActiveCall ac, bool mute);
-  void holdCall(ActiveCall ac, bool hold);
-  void sendDtmf(ActiveCall ac, String tone);
-  void blindTransfer(ActiveCall ac, String target);
-  void setSpeaker(ActiveCall ac, bool on);
+  // Call-control calls return true when the engine accepted them.
+  // v1.2 services audit (C2/F4): they used to be `void` with an
+  // `unawaited()` channel call inside try/catch — the try/catch caught
+  // nothing (the Future fails asynchronously) and the UI state was set
+  // optimistically first, so "muted" could show while the mic was live.
+  // Now the caller awaits the bool and reverts the UI state on false.
+  Future<bool> muteCall(ActiveCall ac, bool mute);
+  Future<bool> holdCall(ActiveCall ac, bool hold);
+  Future<bool> sendDtmf(ActiveCall ac, String tone);
+  Future<bool> blindTransfer(ActiveCall ac, String target);
+  Future<bool> setSpeaker(ActiveCall ac, bool on);
   Future<bool> sendSipMessage(String accountId, String target, String body);
 }
 
@@ -146,6 +161,12 @@ class SipService implements SipEngine {
     String password, {
     bool echoCancellation = true,
     bool noiseSuppression = true,
+    // v1.2 services audit (S8): a WSS account with "register on
+    // startup" off could never be tested or re-registered — the helper
+    // was built with register:false, so no REGISTERED event ever fired
+    // and the 15 s timer reported a misleading failure. Test connection
+    // and Retry pass forceRegister:true; init() respects the flag.
+    bool forceRegister = false,
   }) async {
     await stopAccount(account.id);
     final helper = SIPUAHelper();
@@ -164,10 +185,16 @@ class SipService implements SipEngine {
     session.regTimer = Timer(const Duration(seconds: 15), () {
       if (session.regState != RegState.registering) return;
       session.regState = RegState.failed;
+      session.regDead = true;
       session.regReason = account.transport == 'WSS'
           ? 'No response from ${account.effectiveWsUrl} in 15s — this server may not offer WebSocket SIP, or the URL/port is wrong. If your provider is a plain SIP gateway, switch Transport to UDP (port 5060).'
           : 'No response from ${account.attemptedEndpoint} in 15s — check the host/port and your network.';
       _cb.onRegistration(account.id, RegState.failed, session.regReason);
+      // Stop the helper so a late REGISTERED cannot flip the account
+      // back to green after Diagnostics said Failed (audit S14).
+      try {
+        helper.stop();
+      } catch (_) {}
     });
     final settings = UaSettings()
       ..webSocketUrl = account.effectiveWsUrl
@@ -176,19 +203,21 @@ class SipService implements SipEngine {
       ..password = password
       ..displayName = account.displayName
       ..userAgent = 'XCALL/1.2.0 (Flutter sip_ua)'
-      ..register = account.registerOnStartup
+      ..register = forceRegister || account.registerOnStartup
       ..transportType =
           account.transport == 'TCP' ? TransportType.TCP : TransportType.WS
       ..dtmfMode = DtmfMode.RFC2833
       ..sessionTimers = true;
+    // TURN has no credential field in the model (and no password is ever
+    // stored for it), so a TURN entry with an empty credential would
+    // fail ICE auth silently (audit F1). Omit it and say so in
+    // Diagnostics; STUN/host candidates still work without TURN.
+    if (account.turnServer.isNotEmpty) {
+      _cb.onTransport(account.id,
+          'TURN ${account.turnServer} is configured but XCALL has no TURN password field yet — TURN relay is skipped (STUN/direct media still work).');
+    }
     settings.iceServers = <Map<String, String>>[
       {'urls': account.stunServer},
-      if (account.turnServer.isNotEmpty)
-        {
-          'urls': account.turnServer,
-          'username': account.turnUsername,
-          'credential': '',
-        },
     ];
     // Media constraints: echo cancellation / noise suppression toggles.
     try {
@@ -226,16 +255,21 @@ class SipService implements SipEngine {
     final session = _sessions[accountId];
     if (session == null) return null;
     final dest = _normalizeTarget(target, session.account.domain);
-    final ok = await session.helper.call(
-      dest,
-      voiceOnly: !video,
-      customOptions: {
-        'mediaConstraints': {
-          'audio': true,
-          'video': video,
+    bool ok;
+    try {
+      ok = await session.helper.call(
+        dest,
+        voiceOnly: !video,
+        customOptions: {
+          'mediaConstraints': {
+            'audio': true,
+            'video': video,
+          },
         },
-      },
-    );
+      );
+    } catch (_) {
+      return null;
+    }
     if (!ok) return null;
     // The real ActiveCall is created when callStateChanged fires
     // CALL_INITIATION; return a provisional one so the UI can show
@@ -442,7 +476,13 @@ class SipService implements SipEngine {
       }
       return;
     }
-    sipCall.hangup();
+    try {
+      sipCall.hangup();
+    } catch (_) {
+      // The leg is gone or the UA is torn down — the ENDED event (if
+      // any) still cleans up; never throw into the UI (audit C3).
+      return;
+    }
     // ENDED event cleans up _active.
   }
 
@@ -453,59 +493,96 @@ class SipService implements SipEngine {
   }
 
   @override
-  void muteCall(ActiveCall ac, bool mute) {
-    ac.muted = mute;
+  Future<bool> muteCall(ActiveCall ac, bool mute) async {
     if (ac.isDemo) {
+      ac.muted = mute;
       _cb.onCallState(ac);
-      return;
+      return true;
     }
     final sipCall = _sipCallOf(ac);
-    if (mute) {
-      sipCall?.mute();
-    } else {
-      sipCall?.unmute();
+    if (sipCall == null) return false;
+    try {
+      if (mute) {
+        sipCall.mute();
+      } else {
+        sipCall.unmute();
+      }
+    } catch (_) {
+      return false;
     }
+    // Only report muted once the stack accepted it (audit F4).
+    ac.muted = mute;
+    return true;
   }
 
   @override
-  void holdCall(ActiveCall ac, bool hold) {
+  Future<bool> holdCall(ActiveCall ac, bool hold) async {
     if (ac.isDemo) {
       ac.held = hold;
       ac.state = hold ? ActiveCallState.held : ActiveCallState.connected;
       _cb.onCallState(ac);
-      return;
+      return true;
     }
-    if (hold) {
-      _sipCallOf(ac)?.hold();
-    } else {
-      _sipCallOf(ac)?.unhold();
+    final sipCall = _sipCallOf(ac);
+    if (sipCall == null) return false;
+    try {
+      if (hold) {
+        sipCall.hold();
+      } else {
+        sipCall.unhold();
+      }
+    } catch (_) {
+      return false;
     }
+    ac.held = hold;
+    ac.state = hold ? ActiveCallState.held : ActiveCallState.connected;
+    _cb.onCallState(ac);
+    return true;
   }
 
   @override
-  void sendDtmf(ActiveCall ac, String tone) {
-    if (ac.isDemo) return;
-    _sipCallOf(ac)?.sendDTMF(tone);
+  Future<bool> sendDtmf(ActiveCall ac, String tone) async {
+    if (ac.isDemo) return false;
+    final sipCall = _sipCallOf(ac);
+    if (sipCall == null) return false;
+    try {
+      sipCall.sendDTMF(tone);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Blind transfer (REFER). Attended transfer: put the first call on hold,
   /// call the second party, then refer the first call to the second.
+  /// Returns false when there is no live leg to refer (audit F2 — the
+  /// old void version reported success even when it did nothing).
   @override
-  void blindTransfer(ActiveCall ac, String target) {
-    if (ac.isDemo) return;
+  Future<bool> blindTransfer(ActiveCall ac, String target) async {
+    if (ac.isDemo) return false;
     final session =
         ac.accountId == null ? null : _sessions[ac.accountId!];
-    if (session == null) return;
-    _sipCallOf(ac)?.refer(_normalizeTarget(target, session.account.domain));
+    if (session == null) return false;
+    final sipCall = _sipCallOf(ac);
+    if (sipCall == null) return false;
+    try {
+      sipCall.refer(_normalizeTarget(target, session.account.domain));
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   @override
-  void setSpeaker(ActiveCall ac, bool on) {
-    ac.speaker = on;
+  Future<bool> setSpeaker(ActiveCall ac, bool on) async {
     try {
       Helper.setSpeakerphoneOn(on);
-    } catch (_) {}
+    } catch (_) {
+      return false;
+    }
+    ac.speaker = on;
     _cb.onCallState(ac);
+    return true;
   }
 
   /// Send a SIP MESSAGE. Returns true when the stack accepted it.
@@ -570,6 +647,9 @@ class _Listener implements SipUaHelperListener {
     };
     // A terminal state cancels the 15s timeout timer.
     if (mapped != RegState.unknown) session.regTimer?.cancel();
+    // The 15 s timeout already failed this session and stopped its
+    // helper — a late REGISTERED must not flip it back to green (S14).
+    if (session.regDead && mapped == RegState.registered) return;
     session.regState = mapped;
     session.regReason = state.cause?.toString() ?? '';
     service._cb.onRegistration(

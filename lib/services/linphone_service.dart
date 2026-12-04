@@ -34,6 +34,13 @@ class LinphoneService implements SipEngine {
   String? _activeAccountId;
   Timer? _regPollTimer;
   Timer? _regWatchdog;
+  // Set by the 15 s watchdog: a late `isRegistered == true` must not
+  // flip the account to Registered after Diagnostics said Failed.
+  bool _regTimedOut = false;
+  // The core was stopped (unregistered) but the PhoneLib Dart singleton
+  // must be kept: its constructor throws on a second instance, so a
+  // later start re-uses it via start() instead of re-initialising.
+  bool _libStopped = false;
   final Set<String> _startingAccounts = {};
 
   final Map<String, ActiveCall> _byFplUuid = {};
@@ -41,8 +48,10 @@ class LinphoneService implements SipEngine {
 
   bool get isSupported => Platform.isAndroid || Platform.isWindows;
 
-  /// The one native account currently live, if any.
-  String? get activeAccountId => _activeAccountId;
+  /// The one native account currently live, if any. On Windows the
+  /// live account lives in the plugin backend, not in this class.
+  String? get activeAccountId =>
+      Platform.isWindows ? _win.activeAccountId : _activeAccountId;
 
   void dispose() {
     _eventsSub?.cancel();
@@ -89,8 +98,14 @@ class LinphoneService implements SipEngine {
     // start() returns, so without this a hanging start() left the UI on
     // "Registering…" forever — the Android "reg button does nothing" bug.
     _regWatchdog?.cancel();
+    _regTimedOut = false;
     _regWatchdog = Timer(const Duration(seconds: 15), () {
       if (_activeAccountId == account.id) {
+        // The timeout must actually end the attempt: stop the poll so
+        // a late `isRegistered == true` cannot flip the account to
+        // Registered after Diagnostics said Failed (audit S4 shape).
+        _regTimedOut = true;
+        _regPollTimer?.cancel();
         _cb.onRegistration(
           account.id,
           RegState.failed,
@@ -122,37 +137,63 @@ class LinphoneService implements SipEngine {
           _onEvent,
           onError: (_) {},
         );
+        _libStopped = false;
+      } else if (_libStopped) {
+        // The core was stopped by stopAccount (audit F13): the Dart
+        // PhoneLib singleton cannot be re-created (its constructor
+        // throws on a second instance), so re-subscribe to its event
+        // stream and re-start the existing core instead.
+        _eventsSub = _lib!.events.listen(
+          _onEvent,
+          onError: (_) {},
+        );
+        _libStopped = false;
       }
       await _lib!.start(fpl.Preferences.standard, auth);
       // flutter_phone_lib has no registration event — poll isRegistered.
       // 15s timeout, same as the sip_ua engine: never hang on Registering…
       var waited = 0;
+      var polling = false;
       _regPollTimer = Timer.periodic(const Duration(seconds: 1), (t) async {
-        waited++;
-        bool registered = false;
+        // A slow isRegistered must not let ticks overlap (audit F15).
+        if (polling) return;
+        polling = true;
         try {
-          registered = await _lib!.isRegistered;
-        } catch (_) {}
-        if (registered) {
-          t.cancel();
-          _regWatchdog?.cancel();
-          _cb.onRegistration(
-            account.id,
-            RegState.registered,
-            'Registered via Linphone (${account.transport})',
-          );
-          return;
-        }
-        if (waited >= 15) {
-          t.cancel();
-          _regWatchdog?.cancel();
-          _cb.onRegistration(
-            account.id,
-            RegState.failed,
-            'No registration response from ${account.attemptedEndpoint} in 15s. '
-            'A wrong password usually answers 401 quickly — silence usually means '
-            'the wrong host/port, or UDP is blocked on this network.',
-          );
+          waited++;
+          bool registered = false;
+          try {
+            registered = await _lib?.isRegistered ?? false;
+          } catch (_) {}
+          // The account was stopped/replaced mid-poll, or the 15 s
+          // watchdog already failed it — never report on a dead session.
+          if (_activeAccountId != account.id || _regTimedOut) {
+            t.cancel();
+            return;
+          }
+          if (registered) {
+            t.cancel();
+            _regWatchdog?.cancel();
+            _cb.onRegistration(
+              account.id,
+              RegState.registered,
+              'Registered via Linphone (${account.transport})',
+            );
+            return;
+          }
+          if (waited >= 15) {
+            t.cancel();
+            _regWatchdog?.cancel();
+            _regTimedOut = true;
+            _cb.onRegistration(
+              account.id,
+              RegState.failed,
+              'No registration response from ${account.attemptedEndpoint} in 15s. '
+              'A wrong password usually answers 401 quickly — silence usually means '
+              'the wrong host/port, or UDP is blocked on this network.',
+            );
+          }
+        } finally {
+          polling = false;
         }
       });
     } catch (e) {
@@ -167,15 +208,25 @@ class LinphoneService implements SipEngine {
       await _win.stopAccount(accountId);
       return;
     }
-    _regPollTimer?.cancel();
-    _regWatchdog?.cancel();
+    // Only cancel the timers when THIS account is the live one (audit
+    // S5): stopping account A used to cancel account B's backstop.
     if (_activeAccountId == accountId) {
+      _regPollTimer?.cancel();
+      _regWatchdog?.cancel();
       _activeAccountId = null;
       _byFplUuid.clear();
       _outgoingProvisional = null;
+      // Really stop the core (audit F13): cancel the event subscription
+      // so a stale event cannot create an incoming call after
+      // unregister. _lib itself is KEPT — PhoneLib's constructor throws
+      // on a second instance, so a later start re-uses it; _libStopped
+      // is what tells makeCall the core is down.
+      _eventsSub?.cancel();
+      _eventsSub = null;
       try {
         await _lib?.stop();
       } catch (_) {}
+      _libStopped = true;
     }
   }
 
@@ -199,7 +250,7 @@ class LinphoneService implements SipEngine {
     if (Platform.isWindows) {
       return _win.makeCall(accountId, target, video: video);
     }
-    if (!isSupported || _lib == null) return null;
+    if (!isSupported || _lib == null || _libStopped) return null;
     final dest = _normalizeTarget(target);
     try {
       await _lib!.call(dest);
@@ -257,59 +308,67 @@ class LinphoneService implements SipEngine {
   }
 
   @override
-  void muteCall(ActiveCall ac, bool mute) {
-    ac.muted = mute;
+  Future<bool> muteCall(ActiveCall ac, bool mute) async {
     if (ac.isDemo) {
+      ac.muted = mute;
       _cb.onCallState(ac);
-      return;
+      return true;
     }
     if (Platform.isWindows) {
-      _win.muteCall(ac, mute);
-      return;
+      return _win.muteCall(ac, mute);
     }
     try {
       if (mute) {
-        unawaited(_lib?.audio.mute());
+        await _lib?.audio.mute();
       } else {
-        unawaited(_lib?.audio.unmute());
+        await _lib?.audio.unmute();
       }
-    } catch (_) {}
+    } catch (_) {
+      return false;
+    }
+    // Only report muted once the engine accepted it (audit F4).
+    ac.muted = mute;
+    return true;
   }
 
   @override
-  void holdCall(ActiveCall ac, bool hold) {
+  Future<bool> holdCall(ActiveCall ac, bool hold) async {
     if (ac.isDemo) {
       ac.held = hold;
       ac.state = hold ? ActiveCallState.held : ActiveCallState.connected;
       _cb.onCallState(ac);
-      return;
+      return true;
     }
     if (Platform.isWindows) {
-      _win.holdCall(ac, hold);
-      return;
+      return _win.holdCall(ac, hold);
+    }
+    try {
+      if (hold) {
+        await _lib?.actions.hold();
+      } else {
+        await _lib?.actions.unhold();
+      }
+    } catch (_) {
+      return false;
     }
     ac.held = hold;
     ac.state = hold ? ActiveCallState.held : ActiveCallState.connected;
-    try {
-      if (hold) {
-        unawaited(_lib?.actions.hold());
-      } else {
-        unawaited(_lib?.actions.unhold());
-      }
-    } catch (_) {}
     _cb.onCallState(ac);
+    return true;
   }
 
   @override
-  void sendDtmf(ActiveCall ac, String tone) {
-    if (ac.isDemo) return;
+  Future<bool> sendDtmf(ActiveCall ac, String tone) async {
+    if (ac.isDemo) return false;
     if (Platform.isWindows) {
-      _win.sendDtmf(ac, tone);
-      return;
+      return _win.sendDtmf(ac, tone);
     }
     try {
-      unawaited(_lib?.actions.sendDtmf(tone));
-    } catch (_) {}
+      await _lib?.actions.sendDtmf(tone);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Blind transfer (REFER). On Android flutter_phone_lib exposes
@@ -317,42 +376,52 @@ class LinphoneService implements SipEngine {
   /// completes it with [completeAttendedTransfer] once the second leg
   /// connects. On Windows the native plugin does a real blind REFER.
   @override
-  void blindTransfer(ActiveCall ac, String target) {
-    if (ac.isDemo) return;
+  Future<bool> blindTransfer(ActiveCall ac, String target) async {
+    if (ac.isDemo) return false;
     if (Platform.isWindows) {
-      _win.blindTransfer(ac, target);
-      return;
+      return _win.blindTransfer(ac, target);
     }
     try {
-      unawaited(_lib?.actions.beginAttendedTransfer(_normalizeTarget(target)));
-    } catch (_) {}
+      await _lib?.actions.beginAttendedTransfer(_normalizeTarget(target));
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
-  Future<void> completeAttendedTransfer() async {
+  Future<bool> completeAttendedTransfer(
+      ActiveCall held, ActiveCall connected) async {
     if (Platform.isWindows) {
-      await _win.completeAttendedTransfer();
-      return;
+      return _win.completeAttendedTransfer(held, connected);
     }
+    // flutter_phone_lib's completeAttendedTransfer acts on the core's
+    // current calls (no per-call args); AppState already validated the
+    // two legs share an account before calling.
     try {
       await _lib?.actions.completeAttendedTransfer();
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   @override
-  void setSpeaker(ActiveCall ac, bool on) {
-    ac.speaker = on;
+  Future<bool> setSpeaker(ActiveCall ac, bool on) async {
     if (Platform.isWindows) {
       // Windows has no earpiece: audio already goes to the system
       // default output device (see WindowsLinphoneBackend.setSpeaker).
-      _win.setSpeaker(ac, on);
-      return;
+      return _win.setSpeaker(ac, on);
     }
     try {
-      unawaited(_lib?.audio.routeAudio(
+      await _lib?.audio.routeAudio(
         on ? fpl.AudioRoute.speaker : fpl.AudioRoute.phone,
-      ));
-    } catch (_) {}
+      );
+    } catch (_) {
+      return false;
+    }
+    ac.speaker = on;
     _cb.onCallState(ac);
+    return true;
   }
 
   /// SIP MESSAGE: available on the Windows native engine (the plugin
@@ -452,19 +521,37 @@ class LinphoneService implements SipEngine {
       return;
     }
     if (event is fpl.CallEnded) {
-      final call = _callForState(event.state);
+      // The state can be empty once the call is gone from the native
+      // state (audit S7) — then the end was never delivered and the
+      // call sat on screen forever. Fall back to the single live call,
+      // or the outgoing provisional.
+      final call = _callForState(event.state) ??
+          (_byFplUuid.length == 1
+              ? _byFplUuid.values.first
+              : _outgoingProvisional);
       if (call == null) return;
       call.state = ActiveCallState.ended;
       _cb.onCallState(call);
       _byFplUuid.removeWhere((_, v) => v.id == call.id);
+      if (_outgoingProvisional?.id == call.id) _outgoingProvisional = null;
       return;
     }
     if (event is fpl.OutgoingCallSetupFailed) {
-      final provisional = _outgoingProvisional;
+      // The event carries only a reason — no call id (audit S7). Fail
+      // the provisional if it is still waiting; otherwise the single
+      // live outgoing call (OutgoingCallStarted already bound it).
+      final provisional = _outgoingProvisional ??
+          (_byFplUuid.values.where(
+              (c) => c.direction == CallDirection.outgoing).length ==
+                  1
+              ? _byFplUuid.values.firstWhere(
+                  (c) => c.direction == CallDirection.outgoing)
+              : null);
       if (provisional != null) {
         provisional.state = ActiveCallState.failed;
         provisional.endReason = event.reason.toString();
         _outgoingProvisional = null;
+        _byFplUuid.removeWhere((_, v) => v.id == provisional.id);
         _cb.onCallState(provisional);
       }
       return;

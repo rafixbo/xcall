@@ -163,6 +163,20 @@ class PushService {
           .resolvePlatformSpecificImplementation<
               AndroidFlutterLocalNotificationsPlugin>()
           ?.createNotificationChannel(androidChannel);
+      // The killed-app background handler posts incoming calls to
+      // 'xcall_incoming' — that channel was never created, so on
+      // Android 8+ the notification could be dropped silently and the
+      // phone showed no incoming call at all (audit F5).
+      const incomingChannel = AndroidNotificationChannel(
+        'xcall_incoming',
+        'Incoming calls',
+        description: 'Incoming call alerts (full-screen)',
+        importance: Importance.max,
+      );
+      await local
+          .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin>()
+          ?.createNotificationChannel(incomingChannel);
       localReady = true;
     } catch (_) {
       localReady = false;

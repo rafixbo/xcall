@@ -31,6 +31,7 @@ class AppState extends ChangeNotifier {
       onIncomingCall: _onIncomingCall,
       onCallState: _onCallState,
       onMessage: _onSipMessage,
+      onMessageFailed: _onMessageFailed,
       onMwi: _onMwi,
       onTransport: _onTransport,
     ));
@@ -39,6 +40,7 @@ class AppState extends ChangeNotifier {
       onIncomingCall: _onIncomingCall,
       onCallState: _onCallState,
       onMessage: _onSipMessage,
+      onMessageFailed: _onMessageFailed,
       onMwi: _onMwi,
       onTransport: _onTransport,
     ));
@@ -172,11 +174,24 @@ class AppState extends ChangeNotifier {
       CallKitService.onEvent.listen(_onCallKitEvent);
       await _requestMicPermission();
       if (demoMode) _seedDemoData();
-      // Start every account that wants to register.
+      // Start every account that wants to register — but only ONE
+      // native (UDP/TLS) account can be live at a time (single
+      // LinphoneCore). Starting two left all but the last stuck on
+      // "Registering…" forever, because each start cancelled the
+      // previous account's timeout (audit S3). The first native account
+      // starts; the rest wait on standby with the reason on the card.
+      var nativeStarted = false;
       for (final account in accounts) {
         if (account.registerOnStartup) {
           final pw = await _readPassword(account.id);
           if (pw != null && pw.isNotEmpty) {
+            if (account.usesNativeEngine && nativeStarted) {
+              regStates[account.id] = RegState.standby;
+              regReasons[account.id] =
+                  'Only one UDP/TLS account can be live at a time — this account is on standby. Use Retry on its card to switch to it.';
+              continue;
+            }
+            if (account.usesNativeEngine) nativeStarted = true;
             regStates[account.id] = RegState.registering;
             unawaited(_startAccountEngine(account, pw));
           } else {
@@ -437,8 +452,29 @@ class AppState extends ChangeNotifier {
   /// plugin wrapping the Linphone C API). Never throws: any failure is
   /// reported as a Failed state + reason on the card, so a fire-and-forget
   /// Retry tap can never die silently.
-  Future<void> _startAccountEngine(SipAccount account, String password) async {
+  /// [forceRegister] (audit S8) makes a WSS account register even when
+  /// its "register on startup" flag is off — Test connection and Retry
+  /// pass it; init() does not.
+  Future<void> _startAccountEngine(SipAccount account, String password,
+      {bool forceRegister = false}) async {
     try {
+      // Do not switch the live native account while it is on a call:
+      // the backends re-register in place when a call is live, which
+      // would orphan the live call under the new account's id.
+      if (account.usesNativeEngine) {
+        final liveNative = _lin.activeAccountId;
+        final nativeCallLive = currentCall?.isNative == true ||
+            heldCalls.any((c) => c.isNative);
+        if (liveNative != null &&
+            liveNative != account.id &&
+            nativeCallLive) {
+          regStates[account.id] = RegState.failed;
+          regReasons[account.id] =
+              'Another UDP/TLS account is on a call right now — only one native account can be live at a time. End that call first, then Retry.';
+          notifyListeners();
+          return;
+        }
+      }
       final diag = _diagFor(account.id, account);
       diag.lastAttemptAt = DateTime.now();
       diag.transportState = '';
@@ -455,6 +491,7 @@ class AppState extends ChangeNotifier {
           password,
           echoCancellation: echoCancellation,
           noiseSuppression: noiseSuppression,
+          forceRegister: forceRegister,
         );
       }
     } catch (e) {
@@ -480,7 +517,7 @@ class AppState extends ChangeNotifier {
     regReasons[accountId] = 'Testing…';
     notifyListeners();
     try {
-      await _startAccountEngine(account, pw);
+      await _startAccountEngine(account, pw, forceRegister: true);
     } catch (e) {
       return 'Registration failed: $e';
     }
@@ -491,8 +528,12 @@ class AppState extends ChangeNotifier {
         if (s == RegState.registered) {
           return 'Registered ✓ via ${account.transport} (${account.attemptedEndpoint})';
         }
-        return regReasons[accountId] ??
-            'Registration failed — see Diagnostics for the reason.';
+        // An empty reason is not a reason (audit F7): the Diagnostics
+        // sheet used to show a blank result when the engine stored ''.
+        final reason = regReasons[accountId];
+        return reason != null && reason.isNotEmpty
+            ? reason
+            : 'Registration failed — see Diagnostics for the reason.';
       }
     }
     return 'Still registering after 16s — see Diagnostics (the 15s timeout should have fired; if this persists, report it).';
@@ -578,7 +619,7 @@ class AppState extends ChangeNotifier {
       regStates[accountId] = RegState.registering;
       regReasons[accountId] = '';
       notifyListeners();
-      await _startAccountEngine(account, pw);
+      await _startAccountEngine(account, pw, forceRegister: true);
     } catch (e) {
       regStates[accountId] = RegState.failed;
       regReasons[accountId] = 'Registration failed: $e';
@@ -635,6 +676,19 @@ class AppState extends ChangeNotifier {
       unawaited(_push.showMissedCall(call.displayName));
       return;
     }
+    // A second incoming call while one is already live used to orphan
+    // the first (audit F10): its CallKit UI was never dismissed and its
+    // auto-answer timer kept running. Busy-signal the new one instead.
+    if (currentCall != null &&
+        currentCall!.state != ActiveCallState.ended &&
+        currentCall!.state != ActiveCallState.failed) {
+      _engineFor(call).hangupCall(call);
+      _addRecent(call, CallDirection.missed,
+          note: 'Busy — already on a call');
+      _notify('Missed call',
+          'Missed call from ${call.displayName} (busy on another call)');
+      return;
+    }
     currentCall = call;
     if (vibrationEnabled) {
       try {
@@ -665,7 +719,7 @@ class AppState extends ChangeNotifier {
         unawaited(CallKitService.setConnected(call.callKitId!));
       }
       if (speakerDefault && !call.speaker) {
-        _engineFor(call).setSpeaker(call, true);
+        unawaited(_engineFor(call).setSpeaker(call, true));
       }
     }
     if (call.state == ActiveCallState.ended ||
@@ -687,7 +741,15 @@ class AppState extends ChangeNotifier {
         }
         if (call.recording) unawaited(stopRecording(call));
         if (heldCalls.isNotEmpty) {
-          currentCall = heldCalls.removeLast();
+          // Restore the held call AND unhold it (audit F11): the old
+          // code put it back on screen still on hold, with no way to
+          // resume it from the UI.
+          final restored = heldCalls.removeLast();
+          currentCall = restored;
+          unawaited(_engineFor(restored).holdCall(restored, false));
+          if (restored.callKitId != null) {
+            unawaited(CallKitService.setConnected(restored.callKitId!));
+          }
         } else {
           // Keep the ended call on screen for a few seconds so the user
           // actually sees "Call ended" / "Call failed — <reason>" instead
@@ -734,6 +796,15 @@ class AppState extends ChangeNotifier {
     if (event == null) return;
     final type = event.runtimeType.toString();
     final id = _callKitIdOf(event);
+    // CallKit events must act on THEIR call (audit S10): a stale/late
+    // Decline for a previous call used to hang up the NEW current call.
+    // Ignore the event when its id names a different call than the one
+    // on screen; events with no id keep the old behaviour.
+    if (id != null &&
+        currentCall?.callKitId != null &&
+        currentCall!.callKitId != id) {
+      return;
+    }
     if (type.contains('Accept')) {
       if (currentCall != null) answerCurrent();
     } else if (type.contains('Decline') || type.contains('Ended')) {
@@ -745,14 +816,16 @@ class AppState extends ChangeNotifier {
         declineCurrent();
       }
     }
-    if (id != null && currentCall?.callKitId == id) {
-      // handled above via type checks
-    }
   }
 
   String? _callKitIdOf(dynamic event) {
     try {
-      return event.callKitParams?.id as String?;
+      final fromParams = event.callKitParams?.id as String?;
+      if (fromParams != null) return fromParams;
+    } catch (_) {}
+    // CallEventActionCallTimeout carries only an `id` field.
+    try {
+      return event.id as String?;
     } catch (_) {
       return null;
     }
@@ -760,6 +833,21 @@ class AppState extends ChangeNotifier {
 
   void _onIncomingPush(String name, String number, String callId) {
     if (!pushEnabled) return;
+    // The push used to ignore blocked/DND and overwrite a live call
+    // with a demo object (audit F9): the real INVITE then created a
+    // second ActiveCall for the same call and the demo one was never
+    // ended. Apply the same gates as a real incoming call, and never
+    // replace a live call on screen.
+    if (blockedNumbers.contains(number) ||
+        blockedNumbers.contains(canonicalNumber(number))) {
+      return;
+    }
+    if (dnd) return;
+    if (currentCall != null &&
+        currentCall!.state != ActiveCallState.ended &&
+        currentCall!.state != ActiveCallState.failed) {
+      return;
+    }
     // A real FCM push for a SIP call arrives before the SIP INVITE (the
     // gateway sends it). We show the CallKit/in-app screen immediately;
     // the SIP leg joins when the INVITE lands. In demo / test mode there
@@ -775,9 +863,37 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// A SIP MESSAGE the native engine later reports as failed delivery
+  /// (audit F3): flip the matching outgoing message from "sent" to
+  /// "failed" instead of leaving it marked Sent forever.
+  void _onMessageFailed(String accountId, String target, String reason) {
+    final canon = canonicalNumber(target);
+    ChatMsg? latest;
+    for (final t in threads) {
+      if (canonicalNumber(t.peer) != canon) continue;
+      for (final m in t.messages) {
+        if (m.outgoing &&
+            (m.status == MsgStatus.sent || m.status == MsgStatus.sending)) {
+          latest = m;
+        }
+      }
+    }
+    if (latest != null) {
+      latest.status = MsgStatus.failed;
+      _diagLog(accountId, 'SIP MESSAGE to $target failed: $reason');
+      unawaited(_saveAll());
+      notifyListeners();
+    }
+  }
+
   // ---- outgoing / in-call actions ------------------------------------------
   /// Returns an error string when the call cannot be placed, else null.
-  Future<String?> dial(String number, {bool video = false}) async {
+  /// [account] forces the call onto a specific account — used by
+  /// attended transfer / add-call so the second leg goes out on the
+  /// first call's account, not the active one (audit F12: a cross-engine
+  /// second leg silently failed the transfer).
+  Future<String?> dial(String number,
+      {bool video = false, SipAccount? onAccount}) async {
     final target = number.trim();
     if (target.isEmpty) return 'Enter a number first.';
     if (demoMode && accounts.isEmpty) {
@@ -801,8 +917,13 @@ class AppState extends ChangeNotifier {
       });
       return null;
     }
-    final account = activeAccount ?? accounts.firstOrNull;
+    final account = onAccount ?? activeAccount ?? accounts.firstOrNull;
     if (account == null) return 'Add a SIP account first (Settings → Accounts).';
+    if (video && account.usesNativeEngine) {
+      // Native Linphone calls are audio-only (audit F8): the old code
+      // silently placed an audio call when the user asked for video.
+      return 'Video calls are not supported on UDP/TLS accounts (the native Linphone engine is audio-only). Place an audio call, or use a WSS account for video.';
+    }
     if (regStates[account.id] != RegState.registered) {
       return 'Account ${account.username} is not registered (${regStates[account.id]?.label ?? 'unknown'}). Check Settings → Accounts.';
     }
@@ -856,31 +977,47 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void toggleMute() {
+  Future<void> toggleMute() async {
     final call = currentCall;
     if (call == null) return;
-    _engineFor(call).muteCall(call, !call.muted);
+    // The engine sets the state only when the native call succeeds
+    // (audit F4): on failure the toggle stays as it was, and the
+    // Diagnostics log names the cause instead of showing "muted" while
+    // the mic is live.
+    final ok = await _engineFor(call).muteCall(call, !call.muted);
+    if (!ok) {
+      _diagLog(call.accountId ?? '',
+          'Mute failed — the engine did not accept it.');
+    }
     notifyListeners();
   }
 
-  void toggleHold() {
+  Future<void> toggleHold() async {
     final call = currentCall;
     if (call == null) return;
-    _engineFor(call).holdCall(call, !call.held);
+    final ok = await _engineFor(call).holdCall(call, !call.held);
+    if (!ok) {
+      _diagLog(call.accountId ?? '',
+          'Hold failed — the engine did not accept it.');
+    }
     notifyListeners();
   }
 
-  void toggleSpeaker() {
+  Future<void> toggleSpeaker() async {
     final call = currentCall;
     if (call == null) return;
-    _engineFor(call).setSpeaker(call, !call.speaker);
+    final ok = await _engineFor(call).setSpeaker(call, !call.speaker);
+    if (!ok) {
+      _diagLog(call.accountId ?? '',
+          'Speaker switch failed — the engine did not accept it.');
+    }
     notifyListeners();
   }
 
   void sendDtmf(String tone) {
     final call = currentCall;
     if (call == null) return;
-    _engineFor(call).sendDtmf(call, tone);
+    unawaited(_engineFor(call).sendDtmf(call, tone));
   }
 
   Future<String?> blindTransfer(String target) async {
@@ -888,8 +1025,12 @@ class AppState extends ChangeNotifier {
     if (call == null) return 'No active call.';
     if (call.isDemo) return 'Transfer needs a real SIP call (demo call).';
     if (target.trim().isEmpty) return 'Enter a number to transfer to.';
-    _engineFor(call).blindTransfer(call, target);
-    return null;
+    // The engine reports whether the REFER was actually issued (audit
+    // F2): the old void version always returned success.
+    final ok = await _engineFor(call).blindTransfer(call, target);
+    return ok
+        ? null
+        : 'Transfer failed — the engine did not accept it (see Diagnostics).';
   }
 
   /// Attended transfer: hold the current call, call the target, then
@@ -899,10 +1040,15 @@ class AppState extends ChangeNotifier {
     if (call == null) return 'No active call.';
     if (call.isDemo) return 'Transfer needs a real SIP call (demo call).';
     if (target.trim().isEmpty) return 'Enter a number to transfer to.';
-    _engineFor(call).holdCall(call, true);
+    await _engineFor(call).holdCall(call, true);
     transferInProgress = true;
     notifyListeners();
-    final err = await dial(target);
+    // The second leg goes out on the FIRST call's account (audit F12),
+    // not the active account — a cross-engine second leg could never
+    // complete the transfer.
+    final firstAccount =
+        accounts.where((a) => a.id == call.accountId).firstOrNull;
+    final err = await dial(target, onAccount: firstAccount);
     if (err != null) transferInProgress = false;
     return err;
   }
@@ -912,11 +1058,22 @@ class AppState extends ChangeNotifier {
       return 'No held call to transfer.';
     }
     final first = heldCalls.first;
+    final second = currentCall!;
+    // Both legs must share an account (audit F12/R3): a transfer
+    // across engines/accounts silently did nothing.
+    if (first.accountId != second.accountId) {
+      transferInProgress = false;
+      return 'Cannot transfer — the held call and the current call are on different accounts.';
+    }
     try {
+      bool ok;
       if (first.isNative) {
-        await _lin.completeAttendedTransfer();
+        ok = await _lin.completeAttendedTransfer(first, second);
       } else {
-        _sip.blindTransfer(first, currentCall!.remoteNumber);
+        ok = await _sip.blindTransfer(first, second.remoteNumber);
+      }
+      if (!ok) {
+        return 'Transfer failed — the engine did not accept it (see Diagnostics).';
       }
     } finally {
       transferInProgress = false;
@@ -929,12 +1086,15 @@ class AppState extends ChangeNotifier {
     final call = currentCall;
     if (call == null) return 'No active call.';
     if (call.isDemo) return 'Add call needs a real SIP call (demo call).';
-    _engineFor(call).holdCall(call, true);
+    await _engineFor(call).holdCall(call, true);
     heldCalls.add(call);
-    final err = await dial(target);
+    // Second leg on the first call's account (audit F12).
+    final firstAccount =
+        accounts.where((a) => a.id == call.accountId).firstOrNull;
+    final err = await dial(target, onAccount: firstAccount);
     if (err != null) {
       heldCalls.remove(call);
-      _engineFor(call).holdCall(call, false);
+      await _engineFor(call).holdCall(call, false);
     }
     return err;
   }
@@ -942,10 +1102,10 @@ class AppState extends ChangeNotifier {
   void swapCalls() {
     if (heldCalls.isEmpty || currentCall == null) return;
     final other = heldCalls.removeLast();
-    _engineFor(currentCall!).holdCall(currentCall!, true);
+    unawaited(_engineFor(currentCall!).holdCall(currentCall!, true));
     heldCalls.add(currentCall!);
     currentCall = other;
-    _engineFor(other).holdCall(other, false);
+    unawaited(_engineFor(other).holdCall(other, false));
     notifyListeners();
   }
 
@@ -1385,7 +1545,9 @@ class AppState extends ChangeNotifier {
       await _saveAll();
       // Imported accounts used to sit at "Unknown" until restart or a
       // manual Retry each. Start registration now for every imported
-      // account that has a stored password on this device.
+      // account that has a stored password on this device — but only
+      // ONE native (UDP/TLS) account can be live at a time (audit S3).
+      var nativeStarted = _lin.activeAccountId != null;
       for (final id in importedIds) {
         final acc = accounts.where((a) => a.id == id).firstOrNull;
         if (acc == null) continue;
@@ -1393,8 +1555,15 @@ class AppState extends ChangeNotifier {
           regStates[id] = RegState.standby;
           continue;
         }
+        if (acc.usesNativeEngine && nativeStarted) {
+          regStates[id] = RegState.standby;
+          regReasons[id] =
+              'Only one UDP/TLS account can be live at a time — this account is on standby. Use Retry on its card to switch to it.';
+          continue;
+        }
         final pw = await _readPassword(id);
         if (pw != null && pw.isNotEmpty) {
+          if (acc.usesNativeEngine) nativeStarted = true;
           regStates[id] = RegState.registering;
           unawaited(_startAccountEngine(acc, pw));
         } else {

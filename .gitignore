@@ -52,3 +52,6 @@ app.*.map.json
 windows/linphone-sdk/
 linphone-sdk.zip
 linphone-sdk-tmp/
+
+# Built artifacts (APKs/zips) are delivered via links, never committed.
+artifacts/

@@ -526,6 +526,123 @@ Evaluated in order:
   idempotent — headers/DLLs fetched only when missing, import libs
   (re)generated whenever missing or too small — so a cache holding
   good DLLs but empty `.lib`s heals itself without re-downloading.
+- **Windows CI — lib.exe diagnosis (commit 6778c6e):** run 47367806295
+  proved the Python parser works in CI (3,972 C exports from the x64
+  DLL) but the generated `.lib` failed the `__imp_` probe — and
+  `lib.exe`'s output had been swallowed by `| Out-Null` with no
+  `$LASTEXITCODE` check, so the cause was invisible (a failed lib.exe
+  can leave a `.lib` file behind, which passed the existence check).
+  Fix: `.def` now written with CRLF + deduped names, lib.exe output
+  shown in the log, its exit code checked immediately, `.lib` size
+  logged and required >10 KB, `__imp_` symbol count logged before the
+  probe check.
+- **Windows CI — the dumpbin probe was the bug (commit ed4d7d0):** run
+  47370081868 proved lib.exe produces a real 1,266,682-byte import
+  lib for 3,972 exports, yet `dumpbin /symbols` reported 0 `__imp_`
+  symbols for it — the probe is broken, not the lib. Dropped it; the
+  size check (>500 KB liblinphone, >50 KB bctoolbox) plus the real
+  link step are the verification (a bad `.lib` fails the build with
+  LNK2019).
+- **Windows CI — INSTALL target fails, cause hidden (run 47372637475):**
+  with the probe dropped, the import libs verified (1,266,682 bytes)
+  and the build compiled + linked all the way to the CMake INSTALL
+  target — then `cmake -DBUILD_TYPE=Release -P cmake_install.cmake`
+  exited 1 (MSB3073). `flutter build windows` hides the inner
+  cmake/MSBuild error text, so the log names no cause. Next step:
+  the workflow now builds with `--verbose` so the cmake_install error
+  prints in the log.
+- **Services audit, reconciled (second audit agent, report arrived
+  after commit 5990213 — its findings were checked against the
+  post-sweep code; already-fixed items were NOT re-fixed):**
+  - Already fixed by 5990213, confirmed in code: C1 (firstWhere
+    guards), F6 (per-key _loadAll), S1 (sip_ua provisional mapping),
+    S9 (watchdog armed before the hangable awaits, both backends).
+  - **Fixed in this commit (services-audit round 2):**
+    - S2 Windows End/Decline never cleared the call screen (hangup
+      removed the call from _byId before the `ended` event; now the
+      event removes it, with a 3 s fallback that ends the UI object).
+    - S3 App start with 2+ native accounts left all but the last on
+      "Registering…" forever (init + import now start only the first
+      native account; the rest stand by with the reason on the card).
+    - S4 Windows 15 s timeout reported Failed but never stopped the
+      attempt (now marks failed, cancels the poll, unregisters the
+      core; a late `ok` is ignored). Android watchdog likewise stops
+      the poll and a `_regTimedOut` flag blocks a late Registered.
+    - S5 Stopping/deleting one account cancelled another account's
+      registration timer (both backends now cancel only when the id
+      is the live one).
+    - S6 Windows ignored accountId in native events — a stale event
+      for account A could fail account B (events with a mismatched
+      accountId are now dropped).
+    - S7 Android outgoing-call setup failure after OutgoingCallStarted
+      was dropped, and CallEnded with an empty state was dropped
+      (both now fall back to the single live outgoing call / the
+      provisional).
+    - S8 A WSS account with "register on startup" off could never be
+      tested or re-registered (startAccount takes forceRegister;
+      testConnection + Retry pass it).
+    - S10 CallKit events acted on whatever call was current, ignoring
+      the event's id (now ignored when the id names another call;
+      Timeout's bare `id` field is also read).
+    - C2 `try { unawaited(...) } catch` around channel calls caught
+      nothing (all call-control methods are now `Future<bool>` and
+      await the native call inside try/catch).
+    - C3 sip_ua hangup/mute/hold/DTMF/transfer/makeCall threw into
+      the UI (all guarded; makeCall returns null on throw).
+    - C4 One malformed native event killed a whole 250 ms poll batch
+      (per-event try/catch; callId coerced from int/num/String).
+    - F1 TURN credential was hardcoded `''` and no TURN password
+      field exists (TURN iceServer omitted when configured, with a
+      Diagnostics warning; STUN/direct media still work).
+    - F2 Transfer always reported success even when it did nothing
+      (blindTransfer/completeAttendedTransfer now return bool; the UI
+      shows the failure).
+    - F3 SIP MESSAGE stayed "Sent" when delivery failed (new
+      onMessageFailed callback flips the matching message to failed).
+    - F4 Mute/hold set the UI state optimistically before the native
+      call (state now set only on success; AppState logs a
+      Diagnostics line on failure).
+    - F5 Killed-app incoming-call notification was posted to the
+      `xcall_incoming` channel, which was never created (channel now
+      created in _initLocal).
+    - F7 testConnection could return an empty string (empty reason now
+      falls back to "Registration failed — see Diagnostics…").
+    - F8 Video calls were silently downgraded to audio on native
+      engines (dial now refuses video on UDP/TLS accounts with the
+      reason).
+    - F9 Push incoming ignored callId, overwrote a live call, ignored
+      DND/blocked (blocked/DND gates applied; a live call is never
+      replaced).
+    - F10 A second incoming call orphaned the first (new one is now
+      busy-signalled while any call is live).
+    - F11 A restored held call was never unheld (restored call is
+      unheld via its engine + re-announced to CallKit).
+    - F12 Second leg of add-call / attended transfer went out on the
+      active account, not the first call's account (dial takes an
+      optional account; both legs must share an account or the
+      transfer refuses).
+    - F13 Android native core was never really stopped (event
+      subscription cancelled + `_libStopped` flag on stop; the PhoneLib
+      Dart singleton is KEPT — its constructor throws on a second
+      instance, so a later start re-subscribes and re-starts it
+      instead of re-initialising. flutter_phone_lib exposes no
+      answer-by-uuid, so answerCall still answers the core's current
+      call — single-call assumption on Android native).
+    - F14 sip_ua 15 s timeout left the helper running so state flapped
+      (timeout now stops the helper and marks the session dead; late
+      REGISTERED events are ignored).
+    - F15 Android registration poll could overlap itself and reported
+      for a stopped account (isPolling flag + active-account check
+      after the await).
+    - R1 Windows call/message/transfer used the STARTED account's
+      domain, never the account asked for (now refused with a
+      Diagnostics reason when the id is not the live native account).
+    - R3 Attended transfer picked legs arbitrarily from _byId (legs
+      are now passed explicitly from AppState).
+  - Not fixed (out of scope for v1.2, noted): CallKit showOutgoing
+    30 s timeout on a long ring; demo-dial Timer / push onMessage
+    subscription never cancelled (harmless in practice); onNewReinvite
+    accepts re-INVITEs with `{}` (cosmetic).
 - **Not reproduced:** nothing from Rafi's side arrived (no screenshots,
   no exact error texts), so there is no "could not reproduce" list from
   live reports — every defect above was found in code review and fixed

@@ -55,40 +55,132 @@ jobs:
           cache: true
       - name: Enable Windows desktop
         run: flutter config --enable-windows-desktop
-      - name: Cache Linphone SDK (Windows)
+      - name: Cache Linphone x64 (Windows)
         uses: actions/cache@v4
         with:
           path: windows/linphone-sdk
-          key: linphone-sdk-5.3.19
-      - name: Download Linphone SDK (Windows)
-        # The xcall_linphone plugin links liblinphone.lib and bundles the
-        # SDK runtime DLLs; the SDK (72 MB) is not committed to the repo.
-        # Source: https://download.linphone.org/releases/windows/sdk/
-        #   linphone-sdk-Desktop-5.3.19.zip (latest stable Desktop SDK).
+          key: linphone-x64-5.3.4
+      - name: Fetch Linphone x64 (headers + DLLs + import libs)
+        # WHY THIS EXISTS: the official Linphone Desktop SDK zip
+        # (linphone-sdk-Desktop-5.3.19.zip) is 32-BIT ONLY — its .lib/.dll
+        # are i386, and Flutter Windows builds are x64-only, so it can
+        # never link (53x LNK2019, run 47355104133). There is no x64
+        # Desktop SDK zip and the NuGet package has no C headers and only
+        # UWP x64 libs. So this step assembles an x64 SDK from two
+        # official sources:
+        #   * headers  — the 5.3.19 SDK zip (include/ only; its lib/bin
+        #     are 32-bit and are NOT used),
+        #   * DLLs     — the Linphone 5.3.4 desktop app installer
+        #     (win64, same 5.3.x era as the headers), extracted with 7z
+        #     or installed silently, then the DLL dependency closure is
+        #     copied,
+        #   * .lib     — MSVC import libs generated from the DLL exports
+        #     with dumpbin + lib.exe (the app ships no .lib files).
+        # Layout produced (what the plugin CMake expects):
+        #   windows/linphone-sdk/include/  (SDK headers)
+        #   windows/linphone-sdk/lib/liblinphone.lib, bctoolbox.lib
+        #   windows/linphone-sdk/bin/*.dll (liblinphone + closure)
         shell: pwsh
         run: |
-          if (-not (Test-Path windows/linphone-sdk/lib/liblinphone.lib)) {
-            # download.linphone.org is occasionally slow to answer from
-            # the runner — retry up to 3 times instead of failing the
-            # whole job on one timeout, and reject a partial download.
-            $url = 'https://download.linphone.org/releases/windows/sdk/linphone-sdk-Desktop-5.3.19.zip'
+          $ErrorActionPreference = 'Stop'
+          $sdkDir = 'windows/linphone-sdk'
+          if ((Test-Path "$sdkDir/lib/liblinphone.lib") -and
+              (Test-Path "$sdkDir/lib/bctoolbox.lib") -and
+              (Test-Path "$sdkDir/bin/liblinphone.dll")) {
+            Write-Host 'Linphone x64 already cached — skipping fetch.'
+            exit 0
+          }
+          function Download-WithRetry([string]$url, [string]$out, [int]$minBytes) {
             $ok = $false
             for ($i = 1; $i -le 3 -and -not $ok; $i++) {
               try {
-                Write-Host "Downloading Linphone SDK (attempt $i/3)..."
-                Invoke-WebRequest -Uri $url -OutFile $env:TEMP/linphone-sdk.zip
-                if ((Get-Item $env:TEMP/linphone-sdk.zip).Length -gt 10000000) { $ok = $true }
+                Write-Host "Downloading $url (attempt $i/3)..."
+                Invoke-WebRequest -Uri $url -OutFile $out
+                if ((Get-Item $out).Length -gt $minBytes) { $ok = $true }
               } catch {
                 Write-Host "Attempt $i failed: $($_.Exception.Message)"
                 if ($i -lt 3) { Start-Sleep -Seconds 15 }
               }
             }
-            if (-not $ok) { throw 'Could not download the Linphone SDK after 3 attempts' }
-            Expand-Archive $env:TEMP/linphone-sdk.zip -DestinationPath $env:TEMP/linphone-sdk-tmp -Force
-            New-Item -ItemType Directory -Force -Path windows/linphone-sdk | Out-Null
-            Copy-Item $env:TEMP/linphone-sdk-tmp/linphone-sdk/win32/* windows/linphone-sdk -Recurse -Force
+            if (-not $ok) { throw "Could not download $url after 3 attempts" }
           }
-          Get-ChildItem windows/linphone-sdk/lib/liblinphone.lib, windows/linphone-sdk/include/linphone/linphonecore.h, windows/linphone-sdk/bin/liblinphone.dll | Select-Object FullName, Length
+          # 1. Headers from the SDK zip (include/ only).
+          Download-WithRetry 'https://download.linphone.org/releases/windows/sdk/linphone-sdk-Desktop-5.3.19.zip' "$env:TEMP/linphone-sdk.zip" 10000000
+          Expand-Archive "$env:TEMP/linphone-sdk.zip" -DestinationPath "$env:TEMP/linphone-sdk-tmp" -Force
+          New-Item -ItemType Directory -Force -Path "$sdkDir/include" | Out-Null
+          Copy-Item "$env:TEMP/linphone-sdk-tmp/linphone-sdk/win32/include/*" "$sdkDir/include" -Recurse -Force
+          if (-not (Test-Path "$sdkDir/include/linphone/linphonecore.h")) { throw 'SDK headers missing after extract' }
+          # 2. x64 DLLs from the Linphone 5.3.4 desktop installer.
+          Download-WithRetry 'https://download.linphone.org/releases/windows/app/Linphone-5.3.4-win64.exe' "$env:TEMP/linphone-app.exe" 10000000
+          $appRoot = $null
+          Write-Host 'Trying 7z extraction of the installer...'
+          & 7z x -y "$env:TEMP/linphone-app.exe" -o"$env:TEMP/linphone-app-7z" | Out-Null
+          $probe = Get-ChildItem -Path "$env:TEMP/linphone-app-7z" -Filter 'liblinphone.dll' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($probe) { $appRoot = $probe.DirectoryName }
+          if (-not $appRoot) {
+            Write-Host '7z extraction did not yield the DLLs — silent-installing the app instead...'
+            Start-Process -FilePath "$env:TEMP/linphone-app.exe" -ArgumentList '/S', "/D=$env:TEMP\linphone-app-inst" -Wait
+            $probe = Get-ChildItem -Path "$env:TEMP/linphone-app-inst" -Filter 'liblinphone.dll' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($probe) { $appRoot = $probe.DirectoryName }
+          }
+          if (-not $appRoot) { throw 'Could not obtain x64 liblinphone.dll from the Linphone 5.3.4 installer (7z extract + silent install both failed)' }
+          Write-Host "Linphone app files at: $appRoot"
+          # 3. Locate dumpbin.exe / lib.exe via vswhere.
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $msvcBin = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64" -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $dumpbin = Join-Path $msvcBin.FullName 'dumpbin.exe'
+          $libTool = Join-Path $msvcBin.FullName 'lib.exe'
+          if (-not (Test-Path $dumpbin)) { throw 'dumpbin.exe not found' }
+          if (-not (Test-Path $libTool)) { throw 'lib.exe not found' }
+          # 4. Verify the DLL is x64 and exports the C API the plugin uses.
+          $headers = & $dumpbin /headers (Join-Path $appRoot 'liblinphone.dll')
+          if (-not ($headers | Select-String -Pattern 'machine \(x64\)')) { throw 'liblinphone.dll is NOT x64 — wrong installer' }
+          $exports = & $dumpbin /exports (Join-Path $appRoot 'liblinphone.dll')
+          foreach ($fn in @('linphone_factory_get', 'linphone_core_iterate', 'linphone_core_create_chat_room_6', 'linphone_call_send_dtmf', 'linphone_proxy_config_get_state')) {
+            if (-not ($exports | Select-String -SimpleMatch $fn)) { throw "liblinphone.dll does not export $fn" }
+          }
+          $bctExports = & $dumpbin /exports (Join-Path $appRoot 'bctoolbox.dll')
+          if (-not ($bctExports | Select-String -SimpleMatch 'bctbx_list_append')) { throw 'bctoolbox.dll does not export bctbx_list_append' }
+          # 5. Generate MSVC import libs from the DLL exports.
+          function New-ImportLib([string]$dllName) {
+            $dllPath = Join-Path $appRoot $dllName
+            $base = [System.IO.Path]::GetFileNameWithoutExtension($dllName)
+            $defPath = Join-Path $env:TEMP "$base.def"
+            $outLib = Join-Path $sdkDir "lib/$base.lib"
+            New-Item -ItemType Directory -Force -Path "$sdkDir/lib" | Out-Null
+            $lines = @("LIBRARY $base", 'EXPORTS')
+            foreach ($line in (& $dumpbin /exports $dllPath)) {
+              if ($line -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*$') {
+                $lines += $Matches[1]
+              }
+            }
+            $lines | Set-Content -Path $defPath -Encoding Ascii
+            Write-Host "Generating $outLib from $($lines.Count - 2) exports..."
+            & $libTool "/def:$defPath" "/out:$outLib" /machine:x64 | Out-Null
+            if (-not (Test-Path $outLib)) { throw "Failed to generate $outLib" }
+          }
+          New-ImportLib 'liblinphone.dll'
+          New-ImportLib 'bctoolbox.dll'
+          # 6. Copy the DLL dependency closure (liblinphone + bctoolbox +
+          # everything they load that ships with the app; system DLLs are
+          # skipped — they come from System32 on Rafi's PC).
+          New-Item -ItemType Directory -Force -Path "$sdkDir/bin" | Out-Null
+          $queue = New-Object System.Collections.Generic.List[string]
+          $queue.Add('liblinphone.dll'); $queue.Add('bctoolbox.dll')
+          $seen = @{}
+          $idx = 0
+          while ($idx -lt $queue.Count) {
+            $name = $queue[$idx]; $idx++
+            if ($seen.ContainsKey($name.ToLower())) { continue }
+            $seen[$name.ToLower()] = $true
+            $found = Get-ChildItem -Path $appRoot -Filter $name -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $found) { Write-Host "Dependency $name not in app dir (system DLL, skipped)"; continue }
+            Copy-Item $found.FullName "$sdkDir/bin" -Force
+            $deps = & $dumpbin /dependents $found.FullName | Select-String -Pattern '^\s+([A-Za-z0-9_.\-]+\.dll)\s*$' | ForEach-Object { $_.Matches.Groups[1].Value }
+            foreach ($d in $deps) { if (-not $seen.ContainsKey($d.ToLower())) { $queue.Add($d) } }
+          }
+          Get-ChildItem "$sdkDir/lib/liblinphone.lib", "$sdkDir/lib/bctoolbox.lib", "$sdkDir/include/linphone/linphonecore.h", "$sdkDir/bin/liblinphone.dll" | Select-Object FullName, Length
+          Write-Host "Bundled DLLs: $((Get-ChildItem "$sdkDir/bin/*.dll").Count)"
       - name: Analyze
         run: flutter analyze --no-fatal-infos
       - name: Build Windows release
@@ -102,6 +194,8 @@ jobs:
         run: |
           Get-ChildItem build\windows\x64\runner\Release\*.dll | Select-Object Name, Length
           if (-not (Test-Path build\windows\x64\runner\Release\liblinphone.dll)) { throw 'liblinphone.dll missing from bundle' }
+          if (-not (Test-Path build\windows\x64\runner\Release\bctoolbox.dll)) { throw 'bctoolbox.dll missing from bundle' }
+          if (-not (Test-Path build\windows\x64\runner\Release\belle-sip.dll)) { throw 'belle-sip.dll missing from bundle' }
           if (-not (Test-Path build\windows\x64\runner\Release\xcall_linphone_plugin.dll)) { throw 'xcall_linphone_plugin.dll missing from bundle' }
           if (-not (Test-Path build\windows\x64\runner\Release\xcall.exe)) { throw 'xcall.exe missing' }
       - name: Zip Windows release

@@ -63,12 +63,21 @@ target_include_directories(${PLUGIN_NAME} INTERFACE
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin)
 
 # === Linphone SDK (Windows) ================================================
-# The SDK is NOT committed to the repo (72 MB). CI downloads it before the
-# build into <repo>/windows/linphone-sdk (see .github/workflows/build-apk.yml);
-# a local Windows dev can do the same, or point LINPHONE_SDK_DIR at an
-# existing copy. Layout expected (linphone-sdk-Desktop-5.3.19.zip):
+# The SDK is NOT committed to the repo. CI assembles an x64 SDK into
+# <repo>/windows/linphone-sdk (see .github/workflows/build-apk.yml):
+#   include/ — C headers from linphone-sdk-Desktop-5.3.19.zip
+#   lib/     — MSVC import libs GENERATED in CI from the DLL exports
+#              (dumpbin + lib.exe), because the app ships no .lib files
+#   bin/     — the DLL dependency closure from the app installer
+# WHY: the official Desktop SDK zip is 32-BIT ONLY (i386 .lib/.dll) and
+# Flutter Windows builds are x64-only — linking it fails with 53x
+# LNK2019 (CI run 47355104133). The x64 DLLs come from the official
+# Linphone 5.3.4 desktop app installer (win64, same 5.3.x era as the
+# headers). A local Windows dev can replicate this by hand, or point
+# LINPHONE_SDK_DIR at an existing assembled copy.
+# Layout expected:
 #   <sdk>/include/linphone/linphonecore.h
-#   <sdk>/lib/liblinphone.lib
+#   <sdk>/lib/liblinphone.lib + <sdk>/lib/bctoolbox.lib
 #   <sdk>/bin/*.dll
 if(DEFINED ENV{LINPHONE_SDK_DIR})
   set(LINPHONE_SDK_DIR "$ENV{LINPHONE_SDK_DIR}")
@@ -87,14 +96,27 @@ if(NOT EXISTS "${LINPHONE_SDK_DIR}/include/linphone/linphonecore.h")
   message(FATAL_ERROR "Linphone SDK not found at ${LINPHONE_SDK_DIR}. "
     "Download linphone-sdk-Desktop-5.3.19.zip from "
     "https://download.linphone.org/releases/windows/sdk/ and extract its "
-    "win32/ folder there, or set LINPHONE_SDK_DIR.")
+    "win32/include folder there, then add the x64 DLLs + generated "
+    ".lib files (see .github/workflows/build-apk.yml), or set "
+    "LINPHONE_SDK_DIR.")
+endif()
+if(NOT EXISTS "${LINPHONE_SDK_DIR}/lib/liblinphone.lib")
+  message(FATAL_ERROR "liblinphone.lib not found at ${LINPHONE_SDK_DIR}/lib. "
+    "The 32-bit .lib from the SDK zip cannot link into an x64 build — "
+    "generate the x64 import lib from the Linphone 5.3.4 app DLLs "
+    "(see .github/workflows/build-apk.yml).")
 endif()
 target_include_directories(${PLUGIN_NAME} PRIVATE "${LINPHONE_SDK_DIR}/include")
-target_link_libraries(${PLUGIN_NAME} PRIVATE "${LINPHONE_SDK_DIR}/lib/liblinphone.lib")
+# The plugin calls bctbx_list_append/free (bctoolbox) as well as the
+# linphone C API, so both import libs are needed.
+target_link_libraries(${PLUGIN_NAME} PRIVATE
+  "${LINPHONE_SDK_DIR}/lib/liblinphone.lib"
+  "${LINPHONE_SDK_DIR}/lib/bctoolbox.lib")
 
 # List of absolute paths to libraries that should be bundled with the plugin.
-# Flutter copies these next to xcall.exe. All SDK runtime DLLs are bundled
-# except the test-only ones (bctoolbox-tester, bcunit).
+# Flutter copies these next to xcall.exe. bin/ holds the DLL dependency
+# closure assembled by CI (liblinphone + bctoolbox + their deps); the
+# tester/bcunit filters are belt-and-braces in case they ever land there.
 file(GLOB LINPHONE_RUNTIME_DLLS "${LINPHONE_SDK_DIR}/bin/*.dll")
 list(FILTER LINPHONE_RUNTIME_DLLS EXCLUDE REGEX "tester\\.dll$")
 list(FILTER LINPHONE_RUNTIME_DLLS EXCLUDE REGEX "bcunit\\.dll$")

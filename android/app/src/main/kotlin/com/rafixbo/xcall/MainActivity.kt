@@ -1,4 +1,4 @@
-package com.rafixbo.raficall
+package com.rafixbo.xcall
 
 import io.flutter.embedding.android.FlutterActivity
 

@@ -83,11 +83,19 @@ def main():
     libname = dll.replace('\\', '/').rsplit('/', 1)[-1]
     if libname.lower().endswith('.dll'):
         libname = libname[:-4]
-    with open(def_path, 'w', encoding='ascii') as f:
+    # Dedupe (preserve order) — a duplicate export makes lib.exe fail.
+    # CRLF line endings: MSVC tools expect them in .def files.
+    seen = set()
+    unique = []
+    for n in names:
+        if n not in seen:
+            seen.add(n)
+            unique.append(n)
+    with open(def_path, 'w', encoding='ascii', newline='\r\n') as f:
         f.write(f'LIBRARY {libname}\nEXPORTS\n')
-        for n in names:
+        for n in unique:
             f.write(n + '\n')
-    print(f'wrote {def_path} ({len(names)} exports)')
+    print(f'wrote {def_path} ({len(unique)} exports)')
     return 0
 
 

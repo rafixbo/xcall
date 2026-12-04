@@ -186,8 +186,17 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$sdkDir/lib" | Out-Null
             python plugins/xcall_linphone/windows/gen_import_lib.py $dllPath $defPath
             if ($LASTEXITCODE -ne 0) { throw "gen_import_lib.py failed for $dllName" }
-            & $libTool "/def:$defPath" "/out:$outLib" /machine:x64 | Out-Null
+            # Do NOT pipe lib.exe to Out-Null: its output is the only
+            # diagnosis if it rejects the .def, and $LASTEXITCODE must
+            # be read right after it (a pipeline would overwrite it).
+            & $libTool "/def:$defPath" "/out:$outLib" /machine:x64
+            if ($LASTEXITCODE -ne 0) { throw "lib.exe failed for $dllName (exit $LASTEXITCODE) — see its output above" }
             if (-not (Test-Path $outLib)) { throw "Failed to generate $outLib" }
+            $libSize = (Get-Item $outLib).Length
+            Write-Host "$outLib size: $libSize bytes"
+            if ($libSize -lt 10000) { throw "Generated $outLib is only $libSize bytes — lib.exe produced an empty import lib" }
+            $impCount = (& $dumpbin /symbols $outLib | Select-String -Pattern '__imp_' | Measure-Object).Count
+            Write-Host "$outLib contains $impCount __imp_ symbols"
             $syms = & $dumpbin /symbols $outLib | Select-String -SimpleMatch $probeSymbol
             if (-not $syms) { throw "Generated $outLib does not contain $probeSymbol" }
             Write-Host "Verified $outLib contains $probeSymbol"

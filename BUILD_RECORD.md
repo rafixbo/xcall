@@ -88,3 +88,122 @@
 - Repo: https://github.com/rafixbo/xcall
 - Source zip: ~/workspace/your_files/xcall-v1-source.zip (secrets stripped — none in repo)
 - APK + Windows zip: from CI artifacts (links below after green run)
+
+---
+
+## v1.1 — 1.1.0+2 (2026-12-04)
+
+### Why v1.1 exists
+Rafi's account `09649826469@amarip.net` was stuck on "Registering… —
+Connecting…" forever on Windows. Two bugs: (1) v1 is WSS-only but
+amarip.net is a Semux VoIP gateway panel that exposes plain SIP on UDP
+5060, not WSS — the WebSocket never connects and sip_ua never reports a
+failure; (2) the UI had no timeout and showed no error reason. Rafi then
+added: "the design seems too cheapy" + "no smoothness" — so v1.1 is also a
+full premium redesign.
+
+### Engine choice for UDP (research, then code)
+- `sip_ua` cannot do UDP. Evaluated: `linphone_flutter_plugin` 0.0.2
+  (2024, unverified uploader, Android-only, stale — rejected);
+  **`flutter_phone_lib` 1.0.17 (resolved; pubspec `^1.0.15`) — CHOSEN**:
+  maintained by vialerapp.com, AGPL-3.0, Linphone SDK 5.5.x, requires
+  Flutter ≥3.47 / minSdk 26, **Android + iOS only — no Windows support**.
+  No maintained Flutter Linphone plugin exists for Windows; liblinphone
+  itself supports Windows (NuGet/C++) but needs a custom C++ Flutter
+  plugin — v1.2 work, not faked here.
+- **Decision: Android UDP/TLS via flutter_phone_lib; Windows stays
+  WSS-only in v1.1 and fails fast with a named reason (never hangs).**
+- flutter_phone_lib facts that shaped the code: single account only
+  (one PhoneLib instance; `stop()` clears stored auth) — so only one
+  native UDP/TLS account is live at a time, WSS accounts stay
+  multi-account; **no registration event** — `isRegistered` must be
+  polled (1s poll, 15s cap); `Auth(..., secure)` — false = UDP,
+  true = TLS, **no TCP option** (TCP stays on the sip_ua engine);
+  blind REFER is NOT exposed — only attended transfer; SIP MESSAGE is
+  NOT exposed — native accounts report it as unsupported; native
+  incoming calls already show via Linphone's Telecom ConnectionService,
+  so they must NOT also go through flutter_callkit_incoming (double-show).
+  Android needs an Application class calling
+  `startPhoneLib(MainActivity::class.java)` in onCreate.
+
+### What changed
+- **Registration errors + timeout (must-have):** 15s timeout per account
+  on BOTH engines; failure reason on the account card (endpoint +
+  transport + SIP cause + time); per-account Diagnostics sheet (endpoint,
+  transport state, last cause, last attempt time, 50-line log, Test
+  connection + Retry); in-app log view, last 50 lines.
+- **Transport selector:** per account — WSS / UDP / TCP / TLS + Port +
+  separate Server/Host field. `amarip.net` defaults to UDP 5060
+  (documented provider quirk); all other new accounts default to WSS.
+  WSS keeps the WebSocket URL field; UDP/TCP/TLS use host:port.
+- **Second SIP engine:** `LinphoneService implements SipEngine` behind
+  the same interface the UI already uses; AppState routes each account
+  and each call to the right engine by transport. sip_ua/WSS behaviour
+  unchanged. Native calls skip CallKit showIncoming/showOutgoing.
+- **Premium redesign:** full design-system rewrite in `lib/widgets/ui.dart`
+  — palette dark charcoal `#0F141A / #161D26 / #1C2530 / #232F3D` with
+  1px `#2A3646` borders, light `#F1F4F6` + white cards, muted emerald
+  accent `#0EA47C` (never neon), danger `#E5484D`, amber `#E5A13C`,
+  near-white text `#F2F5F7` / secondary `#9AA7B4`; type scale —
+  34px weight-300 dialpad numbers, 11px small-caps section labels
+  (letterSpacing 1.4), semibold section titles; radii 16 (buttons/inputs)
+  / 24 (cards/dialogs) / 28 (bottom sheets); soft shadows; custom
+  `XStatusPill` (Registered = soft green pill with dot, not a bare dot);
+  grouped Settings cards with the account card showing status pill +
+  reason line + Diagnostics; light-mode dialpad keys fixed (muted
+  surface/white circle instead of dark charcoal).
+- **Smoothness:** spring press on keys/buttons (`XPressable`, 0.94 scale,
+  easeOutBack return, haptic tick), 250ms fade+slide tab and page
+  transitions (`PageTransitionsTheme` fade + slight rise), staggered list
+  entrances (45ms/index) on Recents/Contacts/Messages, animated ringing
+  pulse, blurred incoming-call glow (one static blur layer, sigma 70 —
+  never per-frame), call timer isolated in its own widget (no whole-tree
+  setState every second), `ListView.builder` everywhere, `const` kept
+  where possible. **CI cannot prove 60fps — Rafi's phone/PC is the proof.**
+- Version bumped to **1.1.0+2** (pubspec + all version surfaces).
+- Flutter 3.47.6 pin + compileSdk 37 + core-library desugaring kept.
+  Note: flutter_phone_lib 1.0.17's Android plugin targets compileSdk 36
+  while the app uses 37 — expected fine; watch CI.
+
+### CI
+- Run: <TBD — fill after green run> (Android + Windows jobs, both green)
+- Artifact names: `xcall-android-apk-v1.1`, `xcall-windows-v1.1`
+- `flutter analyze --no-fatal-infos`: clean (1 pre-existing info:
+  deprecated `getToken` in push_service.dart, carried from v1).
+- `flutter test`: passes (boot smoke test).
+
+### Artifacts (fill after download + verify)
+- arm64 APK: <size> B, sha256 `<sha>`
+- universal APK: <size> B, sha256 `<sha>`
+- Windows zip: <size> B, sha256 `<sha>` (contains xcall.exe)
+- Source zip: ~/workspace/your_files/xcall-v1.1-source.zip
+- Local paths: ~/workspace/xcall/artifacts/xcall-android-apk-v1.1/
+  and ~/workspace/xcall/artifacts/xcall-windows-v1.1/
+
+### What was tested
+- Headless only: analyze + unit smoke test + CI builds.
+- **NOT proven live:** no UDP registration from this VM (its egress
+  blocks outbound UDP — a SIP OPTIONS probe to amarip.net:5060 got
+  PermissionError), no live call on any engine, no phone/PC run,
+  60fps not measured. Rafi's phone test is the proof (see below).
+
+### Rafi's phone test (amarip.net)
+1. Install the arm64 APK, open Settings → Accounts — his amarip.net
+   account should already show Transport **UDP** and port **5060**
+   (auto-defaulted when the domain was amarip.net).
+2. Tap **Retry**, then open **Diagnostics** and tap **Test connection**.
+3. Read the outcome: **Registered** (green pill) = fixed; **401** = wrong
+   password; **403 / 404** = provider-side; **timeout with reason** =
+   network/provider unreachable — all are real answers, none is a hang.
+4. Then make one real call (UDP account) and confirm audio both ways.
+
+### Known limits (v1.1)
+- UDP/TLS on Windows: NOT in v1.1 (no maintained Flutter Linphone plugin
+  for Windows). v1.2 = custom C++ Flutter plugin around the liblinphone
+  Windows SDK. On Windows a UDP/TLS account fails immediately with that
+  reason instead of hanging.
+- One native (UDP/TLS) account live at a time; WSS accounts unaffected.
+- SIP MESSAGE not available on UDP/TLS accounts (plugin has no API).
+- Native calls are audio-only; video needs a WSS account.
+- Transfer on native accounts is attended-only (no blind REFER API).
+- flutter_phone_lib is AGPL-3.0 (Linphone SDK) — noted in README.

@@ -150,7 +150,9 @@ class _ChatsTab extends StatelessWidget {
       itemBuilder: (context, i) {
         final t = state.threads[i];
         final last = t.messages.isEmpty ? null : t.messages.last;
-        return ListTile(
+        return Stagger(
+          index: i,
+          child: ListTile(
           leading: XAvatar(name: t.peerName ?? t.peer, size: 48),
           title: Text(t.peerName ?? t.peer,
               style: const TextStyle(fontWeight: FontWeight.w600)),
@@ -189,6 +191,7 @@ class _ChatsTab extends StatelessWidget {
                 MaterialPageRoute<void>(
                     builder: (_) => ConversationScreen(peer: t.peer)));
           },
+          ),
         );
       },
     );
@@ -286,7 +289,22 @@ class _ConversationScreenState extends State<ConversationScreen> {
                                 ? XColors.emerald
                                 : (dark
                                     ? XColors.darkCard
-                                    : const Color(0xFFE8EEF3)),
+                                    : Colors.white),
+                            border: Border.all(
+                              color: m.outgoing
+                                  ? Colors.transparent
+                                  : Theme.of(context)
+                                      .dividerColor
+                                      .withValues(alpha: 0.7),
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(
+                                    alpha: dark ? 0.25 : 0.05),
+                                blurRadius: 10,
+                                offset: const Offset(0, 3),
+                              ),
+                            ],
                             borderRadius: BorderRadius.circular(18).copyWith(
                               bottomRight: m.outgoing
                                   ? const Radius.circular(4)

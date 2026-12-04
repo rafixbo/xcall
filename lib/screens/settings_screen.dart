@@ -21,83 +21,143 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Settings',
-            style: TextStyle(fontWeight: FontWeight.w800)),
-      ),
+      appBar: AppBar(title: const Text('Settings')),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
         children: [
-          _section('Accounts'),
+          const XSectionLabel('Accounts'),
           if (state.accounts.isEmpty)
-            const Card(
+            const XCard(
               child: ListTile(
                 title: Text('No SIP accounts yet'),
                 subtitle: Text(
-                    'Add your PBX / VoIP account to start calling. Any provider with SIP over WebSocket (WSS) works.'),
+                    'Add your PBX / VoIP account to start calling. WSS works everywhere; UDP / TLS need the Android app (Linphone).'),
               ),
             ),
           ...state.accounts.map((a) {
             final reg = state.regStates[a.id] ?? RegState.unknown;
             final reason = state.regReasons[a.id] ?? '';
-            return Card(
-              child: ListTile(
-                leading: StatusDot(color: _regColor(reg), size: 12),
-                title: Text(a.displayName,
-                    style: const TextStyle(fontWeight: FontWeight.w700)),
-                subtitle: Text(
-                    '${a.username}@${a.domain}\n${reg.label}${reason.isNotEmpty ? ' — $reason' : ''}'),
-                isThreeLine: true,
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (reg != RegState.registered)
-                      IconButton(
-                        tooltip: 'Register now',
-                        icon: const Icon(Icons.refresh),
-                        onPressed: () => state.reregisterAccount(a.id),
-                      ),
-                    IconButton(
-                      tooltip: 'Share via QR',
-                      icon: const Icon(Icons.qr_code_rounded),
-                      onPressed: () => _showQr(context, state, a),
-                    ),
-                    IconButton(
-                      tooltip: 'Delete',
-                      icon: const Icon(Icons.delete_outline,
-                          color: XColors.danger),
-                      onPressed: () async {
-                        final ok = await showDialog<bool>(
-                          context: context,
-                          builder: (context) => AlertDialog(
-                            title: const Text('Delete account?'),
-                            content: Text(
-                                'Delete ${a.displayName} (${a.username}@${a.domain})?'),
-                            actions: [
-                              TextButton(
-                                  onPressed: () =>
-                                      Navigator.pop(context, false),
-                                  child: const Text('Cancel')),
-                              FilledButton(
-                                  onPressed: () =>
-                                      Navigator.pop(context, true),
-                                  child: const Text('Delete')),
-                            ],
-                          ),
-                        );
-                        if (ok == true) state.deleteAccount(a.id);
-                      },
-                    ),
-                  ],
-                ),
+            final diag = state.diagnostics[a.id];
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: XCard(
                 onTap: () => Navigator.push(
                     context,
                     MaterialPageRoute<void>(
                         builder: (_) => AccountEditorScreen(account: a))),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        XAvatar(name: a.displayName, size: 46),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(a.displayName,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleMedium),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${a.username}@${a.domain}',
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${a.transport} · ${a.attemptedEndpoint}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: Theme.of(context)
+                                      .textTheme
+                                      .bodySmall
+                                      ?.color,
+                                  fontFamily: 'monospace',
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        XStatusPill(state: reg),
+                      ],
+                    ),
+                    if (reason.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        reason,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          height: 1.4,
+                          color: reg == RegState.failed
+                              ? XColors.danger
+                              : Theme.of(context).textTheme.bodySmall?.color,
+                        ),
+                      ),
+                    ],
+                    if (diag != null && diag.lastAttemptAt != null) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        'Last attempt ${fmtTimeAgo(diag.lastAttemptAt!)}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        if (reg != RegState.registered)
+                          _AccountAction(
+                            icon: Icons.refresh_rounded,
+                            label: 'Retry',
+                            onTap: () => state.reregisterAccount(a.id),
+                          ),
+                        const SizedBox(width: 8),
+                        _AccountAction(
+                          icon: Icons.analytics_outlined,
+                          label: 'Diagnostics',
+                          onTap: () => _showDiagnostics(context, state, a),
+                        ),
+                        const Spacer(),
+                        IconButton(
+                          tooltip: 'Share via QR',
+                          icon: const Icon(Icons.qr_code_rounded),
+                          onPressed: () => _showQr(context, state, a),
+                        ),
+                        IconButton(
+                          tooltip: 'Delete',
+                          icon: const Icon(Icons.delete_outline,
+                              color: XColors.danger),
+                          onPressed: () async {
+                            final ok = await showDialog<bool>(
+                              context: context,
+                              builder: (context) => AlertDialog(
+                                title: const Text('Delete account?'),
+                                content: Text(
+                                    'Delete ${a.displayName} (${a.username}@${a.domain})?'),
+                                actions: [
+                                  TextButton(
+                                      onPressed: () =>
+                                          Navigator.pop(context, false),
+                                      child: const Text('Cancel')),
+                                  FilledButton(
+                                      onPressed: () =>
+                                          Navigator.pop(context, true),
+                                      child: const Text('Delete')),
+                                ],
+                              ),
+                            );
+                            if (ok == true) state.deleteAccount(a.id);
+                          },
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             );
           }),
-          const SizedBox(height: 8),
+          const SizedBox(height: 4),
           FilledButton.icon(
             onPressed: () => Navigator.push(
                 context,
@@ -106,151 +166,201 @@ class _SettingsScreenState extends State<SettingsScreen> {
             icon: const Icon(Icons.add),
             label: const Text('Add SIP account'),
           ),
-          const SizedBox(height: 8),
-          const Text(
-            'SIP over WebSocket (WSS) only — Asterisk, FreePBX, FreeSWITCH, 3CX, Kamailio. Raw UDP SIP is not supported by the sip_ua stack. If your server has no WSS endpoint, ask your provider to enable it (Asterisk: http.conf + pjsip transport wss).',
-            style: TextStyle(fontSize: 12),
+          const SizedBox(height: 10),
+          Text(
+            'Transports: WSS (WebSocket, everywhere) and TCP use the WebSocket engine. UDP and TLS use the native Linphone engine — Android only in v1.1; on Windows a UDP/TLS account fails with a clear reason instead of hanging. amarip.net defaults to UDP 5060 (Semux gateway, no WSS).',
+            style: Theme.of(context).textTheme.bodySmall,
           ),
-          _section('Calls'),
-          SwitchListTile(
-            title: const Text('Do Not Disturb'),
-            subtitle: const Text('Decline incoming calls automatically'),
-            value: state.dnd,
-            onChanged: (v) {
-              state.dnd = v;
-              state.saveSettings();
-            },
-          ),
-          SwitchListTile(
-            title: const Text('Auto-answer'),
-            subtitle: const Text('Answer incoming calls automatically'),
-            value: state.autoAnswer,
-            onChanged: (v) {
-              state.autoAnswer = v;
-              state.saveSettings();
-            },
-          ),
-          if (state.autoAnswer)
-            ListTile(
-              title: const Text('Auto-answer delay'),
-              trailing: DropdownButton<int>(
-                value: state.autoAnswerDelay,
-                items: [0, 2, 5, 10, 15]
-                    .map((s) => DropdownMenuItem(
-                        value: s, child: Text('$s sec')))
-                    .toList(),
-                onChanged: (v) {
-                  if (v == null) return;
-                  state.autoAnswerDelay = v;
-                  state.saveSettings();
-                },
-              ),
-            ),
-          ListTile(
-            title: const Text('Call forwarding'),
-            subtitle: const Text(
-                'Numbers are stored per account. Forwarding itself is applied on your PBX/server — XCALL cannot force it from the client.'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => _showForwarding(context, state),
-          ),
-          _section('Audio & codecs'),
-          SwitchListTile(
-            title: const Text('Speaker by default'),
-            value: state.speakerDefault,
-            onChanged: (v) {
-              state.speakerDefault = v;
-              state.saveSettings();
-            },
-          ),
-          SwitchListTile(
-            title: const Text('Echo cancellation'),
-            value: state.echoCancellation,
-            onChanged: (v) {
-              state.echoCancellation = v;
-              state.saveSettings();
-            },
-          ),
-          SwitchListTile(
-            title: const Text('Noise suppression'),
-            value: state.noiseSuppression,
-            onChanged: (v) {
-              state.noiseSuppression = v;
-              state.saveSettings();
-            },
-          ),
-          ListTile(
-            title: const Text('Preferred codec'),
-            subtitle: const Text(
-                'WebRTC negotiates from Opus, G.722, PCMU, PCMA, iLBC. Your preference is requested first where the stack allows.'),
-            trailing: DropdownButton<String>(
-              value: state.preferredCodec,
-              items: ['Opus', 'G.722', 'PCMU', 'PCMA', 'iLBC']
-                  .map((c) =>
-                      DropdownMenuItem(value: c, child: Text(c)))
-                  .toList(),
-              onChanged: (v) {
-                if (v == null) return;
-                state.preferredCodec = v;
-                state.saveSettings();
-              },
+          const XSectionLabel('Calls'),
+          XCard(
+            padding:
+                const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            child: Column(
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Do Not Disturb'),
+                  subtitle:
+                      const Text('Decline incoming calls automatically'),
+                  value: state.dnd,
+                  onChanged: (v) {
+                    state.dnd = v;
+                    state.saveSettings();
+                  },
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Auto-answer'),
+                  subtitle:
+                      const Text('Answer incoming calls automatically'),
+                  value: state.autoAnswer,
+                  onChanged: (v) {
+                    state.autoAnswer = v;
+                    state.saveSettings();
+                  },
+                ),
+                if (state.autoAnswer) ...[
+                  const Divider(height: 1),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Auto-answer delay'),
+                    trailing: DropdownButton<int>(
+                      value: state.autoAnswerDelay,
+                      items: [0, 2, 5, 10, 15]
+                          .map((s) => DropdownMenuItem(
+                              value: s, child: Text('$s sec')))
+                          .toList(),
+                      onChanged: (v) {
+                        if (v == null) return;
+                        state.autoAnswerDelay = v;
+                        state.saveSettings();
+                      },
+                    ),
+                  ),
+                ],
+                const Divider(height: 1),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Call forwarding'),
+                  subtitle: const Text(
+                      'Numbers are stored per account. Forwarding itself is applied on your PBX/server — XCALL cannot force it from the client.'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _showForwarding(context, state),
+                ),
+              ],
             ),
           ),
-          ListTile(
-            title: const Text('STUN / TURN server'),
-            subtitle: Text(
-                'STUN: ${state.stunServer}${state.turnServer.isNotEmpty ? '\nTURN: ${state.turnServer}' : ''}'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => _showStunEditor(context, state),
-          ),
-          ListTile(
-            title: const Text('Microphone / speaker (Windows)'),
-            subtitle: const Text('Pick input & output devices'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () async {
-              await state.refreshAudioDevices();
-              if (context.mounted) _showAudioDevices(context, state);
-            },
-          ),
-          _section('Push & notifications'),
-          SwitchListTile(
-            title: const Text('Push incoming calls'),
-            subtitle: const Text('FCM push for incoming calls (mobile)'),
-            value: state.pushEnabled,
-            onChanged: (v) {
-              state.pushEnabled = v;
-              state.saveSettings();
-            },
-          ),
-          ListTile(
-            title: const Text('Push status'),
-            subtitle: Text(state.push.statusDetail),
-            leading: Icon(
-              Icons.circle,
-              color: switch (state.push.status) {
-                _ => state.push.status.name == 'configured'
-                    ? XColors.emerald
-                    : state.push.status.name == 'unsupported'
-                        ? Colors.grey
-                        : XColors.amber,
-              },
-              size: 14,
+          const XSectionLabel('Audio & codecs'),
+          XCard(
+            padding:
+                const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            child: Column(
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Speaker by default'),
+                  value: state.speakerDefault,
+                  onChanged: (v) {
+                    state.speakerDefault = v;
+                    state.saveSettings();
+                  },
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Echo cancellation'),
+                  value: state.echoCancellation,
+                  onChanged: (v) {
+                    state.echoCancellation = v;
+                    state.saveSettings();
+                  },
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Noise suppression'),
+                  value: state.noiseSuppression,
+                  onChanged: (v) {
+                    state.noiseSuppression = v;
+                    state.saveSettings();
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Preferred codec'),
+                  subtitle: const Text(
+                      'WebRTC negotiates from Opus, G.722, PCMU, PCMA, iLBC. Your preference is requested first where the stack allows.'),
+                  trailing: DropdownButton<String>(
+                    value: state.preferredCodec,
+                    items: ['Opus', 'G.722', 'PCMU', 'PCMA', 'iLBC']
+                        .map((c) =>
+                            DropdownMenuItem(value: c, child: Text(c)))
+                        .toList(),
+                    onChanged: (v) {
+                      if (v == null) return;
+                      state.preferredCodec = v;
+                      state.saveSettings();
+                    },
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('STUN / TURN server'),
+                  subtitle: Text(
+                      'STUN: ${state.stunServer}${state.turnServer.isNotEmpty ? '\nTURN: ${state.turnServer}' : ''}'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _showStunEditor(context, state),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Microphone / speaker (Windows)'),
+                  subtitle: const Text('Pick input & output devices'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    await state.refreshAudioDevices();
+                    if (context.mounted) _showAudioDevices(context, state);
+                  },
+                ),
+              ],
             ),
           ),
-          if (state.push.fcmToken != null)
-            ListTile(
-              title: const Text('FCM token'),
-              subtitle: Text(
-                  '${state.push.fcmToken!.substring(0, 24)}… (tap to copy full token)',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis),
-              trailing: const Icon(Icons.copy),
-              onTap: () {
-                Clipboard.setData(
-                    ClipboardData(text: state.push.fcmToken!));
-                ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('FCM token copied')));
-              },
+          const XSectionLabel('Push & notifications'),
+          XCard(
+            padding:
+                const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            child: Column(
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Push incoming calls'),
+                  subtitle: const Text('FCM push for incoming calls (mobile)'),
+                  value: state.pushEnabled,
+                  onChanged: (v) {
+                    state.pushEnabled = v;
+                    state.saveSettings();
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Push status'),
+                  subtitle: Text(state.push.statusDetail),
+                  leading: Icon(
+                    Icons.circle,
+                    color: switch (state.push.status) {
+                      _ => state.push.status.name == 'configured'
+                          ? XColors.emerald
+                          : state.push.status.name == 'unsupported'
+                              ? Colors.grey
+                              : XColors.amber,
+                    },
+                    size: 14,
+                  ),
+                ),
+                if (state.push.fcmToken != null)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('FCM token'),
+                    subtitle: Text(
+                        '${state.push.fcmToken!.substring(0, 24)}… (tap to copy full token)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    trailing: const Icon(Icons.copy),
+                    onTap: () {
+                      Clipboard.setData(
+                          ClipboardData(text: state.push.fcmToken!));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('FCM token copied')));
+                    },
+                  ),
+              ],
             ),
+          ),
+          const SizedBox(height: 12),
           OutlinedButton.icon(
             onPressed: () {
               state.demoPushCall();
@@ -261,81 +371,108 @@ class _SettingsScreenState extends State<SettingsScreen> {
             icon: const Icon(Icons.notifications_active),
             label: const Text('Test push (simulate FCM incoming call)'),
           ),
-          const SizedBox(height: 6),
-          const Text(
+          const SizedBox(height: 8),
+          Text(
             'Killed-app push needs a Firebase project (google-services.json) AND a server-side push gateway that watches SIP INVITEs and sends FCM. Neither is bundled in v1 — see README.',
-            style: TextStyle(fontSize: 12),
+            style: Theme.of(context).textTheme.bodySmall,
           ),
-          _section('Appearance'),
-          SwitchListTile(
-            title: const Text('Dark theme'),
-            value: state.darkMode,
-            onChanged: (v) {
-              state.darkMode = v;
-              state.saveSettings();
-            },
-          ),
-          SwitchListTile(
-            title: const Text('Ringtone'),
-            value: state.ringtoneEnabled,
-            onChanged: (v) {
-              state.ringtoneEnabled = v;
-              state.saveSettings();
-            },
-          ),
-          SwitchListTile(
-            title: const Text('Vibration'),
-            value: state.vibrationEnabled,
-            onChanged: (v) {
-              state.vibrationEnabled = v;
-              state.saveSettings();
-            },
-          ),
-          _section('Demo mode'),
-          SwitchListTile(
-            title: const Text('Demo mode'),
-            subtitle: const Text(
-                'No SIP server needed — simulates calls, SMS and push so you can see every screen.'),
-            value: state.demoMode,
-            onChanged: (v) => state.setDemoMode(v),
-          ),
-          if (state.demoMode)
-            Wrap(
-              spacing: 8,
+          const XSectionLabel('Appearance'),
+          XCard(
+            padding:
+                const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            child: Column(
               children: [
-                OutlinedButton(
-                    onPressed: state.demoIncomingCall,
-                    child: const Text('Simulate incoming call')),
-                OutlinedButton(
-                    onPressed: state.demoIncomingSms,
-                    child: const Text('Simulate incoming SMS')),
-                OutlinedButton(
-                    onPressed: state.demoPushCall,
-                    child: const Text('Simulate push call')),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Dark theme'),
+                  value: state.darkMode,
+                  onChanged: (v) {
+                    state.darkMode = v;
+                    state.saveSettings();
+                  },
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Ringtone'),
+                  value: state.ringtoneEnabled,
+                  onChanged: (v) {
+                    state.ringtoneEnabled = v;
+                    state.saveSettings();
+                  },
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Vibration'),
+                  value: state.vibrationEnabled,
+                  onChanged: (v) {
+                    state.vibrationEnabled = v;
+                    state.saveSettings();
+                  },
+                ),
               ],
             ),
-          _section('Recordings'),
-          const Text(
-            'In-call recording records your microphone only in v1 — the other side is captured only if on speaker. Full two-way call recording needs a native module (v2). Always tell the other party you are recording.',
-            style: TextStyle(fontSize: 12),
           ),
-          const SizedBox(height: 6),
+          const XSectionLabel('Demo mode'),
+          XCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Demo mode'),
+                  subtitle: const Text(
+                      'No SIP server needed — simulates calls, SMS and push so you can see every screen.'),
+                  value: state.demoMode,
+                  onChanged: (v) => state.setDemoMode(v),
+                ),
+                if (state.demoMode) ...[
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton(
+                          onPressed: state.demoIncomingCall,
+                          child: const Text('Simulate incoming call')),
+                      OutlinedButton(
+                          onPressed: state.demoIncomingSms,
+                          child: const Text('Simulate incoming SMS')),
+                      OutlinedButton(
+                          onPressed: state.demoPushCall,
+                          child: const Text('Simulate push call')),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const XSectionLabel('Recordings'),
+          Text(
+            'In-call recording records your microphone only in v1 — the other side is captured only if on speaker. Full two-way call recording needs a native module (v2). Always tell the other party you are recording.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 8),
           if (state.recordings.isEmpty)
             const Text('No recordings yet.',
                 style: TextStyle(fontSize: 13)),
-          ...state.recordings.map((r) => ListTile(
-                leading: const Icon(Icons.mic),
-                title: Text(r.peer),
-                subtitle: Text('${fmtTimeAgo(r.time)}\n${r.path}',
-                    maxLines: 2),
-                isThreeLine: true,
+          ...state.recordings.map((r) => XCard(
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.mic),
+                  title: Text(r.peer),
+                  subtitle: Text('${fmtTimeAgo(r.time)}\n${r.path}',
+                      maxLines: 2),
+                  isThreeLine: true,
+                ),
               )),
-          _section('Backup & restore'),
-          const Text(
+          const XSectionLabel('Backup & restore'),
+          Text(
             'Backup includes accounts (WITHOUT passwords), settings, contacts and the block list. After restore, re-enter each account password.',
-            style: TextStyle(fontSize: 12),
+            style: Theme.of(context).textTheme.bodySmall,
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
           Row(
             children: [
               Expanded(
@@ -355,47 +492,175 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ],
           ),
-          _section('About'),
-          const ListTile(
-            leading: XLogo(size: 44),
-            title: Text('XCALL',
-                style: TextStyle(fontWeight: FontWeight.w900)),
-            subtitle: Text('Version 1.0.0+1\nSIP softphone for Android & Windows'),
-            isThreeLine: true,
-          ),
-          const ListTile(
-            title: Text('Developer'),
-            subtitle: Text('Nohin Tafsir Rafi / @rafixb'),
-          ),
-          const ListTile(
-            title: Text('Built with'),
-            subtitle: Text(
-                'Flutter · sip_ua (SIP over WebSocket) · flutter_webrtc · flutter_callkit_incoming (mobile) · Firebase Cloud Messaging (client side)'),
+          const XSectionLabel('About'),
+          const XCard(
+            child: Column(
+              children: [
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: XLogo(size: 44),
+                  title: Text('XCALL',
+                      style: TextStyle(fontWeight: FontWeight.w800)),
+                  subtitle: Text(
+                      'Version 1.1.0+2\nSIP softphone for Android & Windows'),
+                  isThreeLine: true,
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text('Developer'),
+                  subtitle: Text('Nohin Tafsir Rafi / @rafixb'),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text('Built with'),
+                  subtitle: Text(
+                      'Flutter · sip_ua (SIP over WebSocket) · flutter_webrtc · flutter_phone_lib / Linphone (native UDP/TLS, Android) · flutter_callkit_incoming (mobile) · Firebase Cloud Messaging (client side)'),
+                ),
+              ],
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _section(String title) {
-    return Padding(
-      padding: const EdgeInsets.only(top: 22, bottom: 6),
-      child: Text(title,
-          style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w800,
-              letterSpacing: 1.0,
-              color: XColors.emerald)),
+  /// Diagnostics bottom sheet: exactly what the app tried, what the
+  /// transport said, the last SIP cause, and a Test connection button.
+  /// This is the v1.1 answer to "why is it stuck on Registering?".
+  void _showDiagnostics(
+      BuildContext context, AppState state, SipAccount account) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheetState) {
+          final diag = state.diagnostics[account.id];
+          final reg = state.regStates[account.id] ?? RegState.unknown;
+          final reason = state.regReasons[account.id] ?? '';
+          return DraggableScrollableSheet(
+            initialChildSize: 0.72,
+            minChildSize: 0.5,
+            maxChildSize: 0.92,
+            expand: false,
+            builder: (context, scroll) => ListView(
+              controller: scroll,
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).dividerColor,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text('Diagnostics — ${account.displayName}',
+                          style: Theme.of(context).textTheme.titleLarge),
+                    ),
+                    XStatusPill(state: reg),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                _diagRow('Account', '${account.username}@${account.domain}'),
+                _diagRow('Transport', account.transport),
+                _diagRow('Trying', account.attemptedEndpoint),
+                if (diag != null) ...[
+                  _diagRow('Transport state',
+                      diag.transportState.isEmpty ? '—' : diag.transportState),
+                  _diagRow('Last attempt',
+                      diag.lastAttemptAt == null
+                          ? '—'
+                          : diag.lastAttemptAt.toString()),
+                ],
+                if (reason.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Text(reason,
+                      style: TextStyle(
+                          fontSize: 13,
+                          height: 1.5,
+                          color: reg == RegState.failed
+                              ? XColors.danger
+                              : Theme.of(context).textTheme.bodySmall?.color)),
+                ],
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  onPressed: () async {
+                    final result =
+                        await state.testConnection(account.id);
+                    setSheetState(() {});
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text(result)));
+                    }
+                  },
+                  icon: const Icon(Icons.wifi_find_rounded),
+                  label: const Text('Test connection'),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    state.reregisterAccount(account.id);
+                    setSheetState(() {});
+                  },
+                  icon: const Icon(Icons.refresh_rounded),
+                  label: const Text('Retry registration'),
+                ),
+                const SizedBox(height: 18),
+                Text('LOG',
+                    style: Theme.of(context).textTheme.labelSmall),
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: XColors.darkBg,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Text(
+                    (diag == null || diag.log.isEmpty)
+                        ? 'No attempts logged yet.'
+                        : diag.log.reversed.join('\n'),
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11,
+                      height: 1.6,
+                      color: Color(0xFFB9C6D2),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
     );
   }
 
-  Color _regColor(RegState s) => switch (s) {
-        RegState.registered => XColors.emerald,
-        RegState.registering => XColors.amber,
-        RegState.failed => XColors.danger,
-        RegState.standby => Colors.grey,
-        _ => Colors.grey,
-      };
+  Widget _diagRow(String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 118,
+            child: Text(label,
+                style: const TextStyle(
+                    fontSize: 12.5, fontWeight: FontWeight.w700)),
+          ),
+          Expanded(
+            child: Text(value,
+                style: const TextStyle(fontSize: 12.5, height: 1.4)),
+          ),
+        ],
+      ),
+    );
+  }
 
   void _showQr(BuildContext context, AppState state, SipAccount a) {
     showDialog<void>(
@@ -476,8 +741,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               await state.addOrUpdateAccountKeepPassword(account);
               if (context.mounted) Navigator.pop(context);
             },
-            child: const Text('Save'),
-          ),
+            child: const Text('Save')),
         ],
       ),
     );
@@ -525,8 +789,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               state.saveSettings();
               Navigator.pop(context);
             },
-            child: const Text('Save'),
-          ),
+            child: const Text('Save')),
         ],
       ),
     );
@@ -581,8 +844,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(content: Text('Backup JSON copied')));
             },
-            child: const Text('Copy'),
-          ),
+            child: const Text('Copy')),
           TextButton(
               onPressed: () => Navigator.pop(context),
               child: const Text('Close')),
@@ -620,9 +882,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         'Backup imported. Re-enter account passwords.')));
               }
             },
-            child: const Text('Import'),
-          ),
+            child: const Text('Import')),
         ],
+      ),
+    );
+  }
+}
+
+/// Small pill action inside an account card (Retry / Diagnostics).
+class _AccountAction extends StatelessWidget {
+  const _AccountAction(
+      {required this.icon, required this.label, required this.onTap});
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(20),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+        decoration: BoxDecoration(
+          color: XColors.emerald.withValues(alpha: 0.12),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: XColors.emerald.withValues(alpha: 0.35)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 15, color: XColors.emerald),
+            const SizedBox(width: 5),
+            Text(label,
+                style: const TextStyle(
+                    color: XColors.emerald,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 12)),
+          ],
+        ),
       ),
     );
   }
@@ -642,6 +940,7 @@ class _AccountEditorScreenState extends State<AccountEditorScreen> {
   late final TextEditingController _displayName;
   late final TextEditingController _username;
   late final TextEditingController _domain;
+  late final TextEditingController _serverHost;
   late final TextEditingController _port;
   late final TextEditingController _wsUrl;
   late final TextEditingController _stun;
@@ -657,6 +956,7 @@ class _AccountEditorScreenState extends State<AccountEditorScreen> {
     _displayName = TextEditingController(text: _account.displayName);
     _username = TextEditingController(text: _account.username);
     _domain = TextEditingController(text: _account.domain);
+    _serverHost = TextEditingController(text: _account.serverHost);
     _port = TextEditingController(text: _account.port.toString());
     _wsUrl = TextEditingController(text: _account.wsUrl);
     _stun = TextEditingController(text: _account.stunServer);
@@ -669,6 +969,7 @@ class _AccountEditorScreenState extends State<AccountEditorScreen> {
     _displayName.dispose();
     _username.dispose();
     _domain.dispose();
+    _serverHost.dispose();
     _port.dispose();
     _wsUrl.dispose();
     _stun.dispose();
@@ -676,13 +977,26 @@ class _AccountEditorScreenState extends State<AccountEditorScreen> {
     super.dispose();
   }
 
+  void _applyTransportDefault(String transport) {
+    // Sensible ports per transport, so a new account is never left on a
+    // stale port from another transport.
+    if (transport == 'UDP' && _account.port == 8089) {
+      _account.port = 5060;
+      _port.text = '5060';
+    } else if (transport == 'TLS' && _account.port == 5060) {
+      _account.port = 5061;
+      _port.text = '5061';
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final isNew = widget.account == null;
+    final isWss = _account.transport == 'WSS';
+    final isNative = _account.transport == 'UDP' || _account.transport == 'TLS';
     return Scaffold(
       appBar: AppBar(
-          title: Text(isNew ? 'Add SIP account' : 'Edit account',
-              style: const TextStyle(fontWeight: FontWeight.w800))),
+          title: Text(isNew ? 'Add SIP account' : 'Edit account')),
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
@@ -726,7 +1040,28 @@ class _AccountEditorScreenState extends State<AccountEditorScreen> {
                 hintText: 'pbx.example.com',
                 border: OutlineInputBorder()),
             controller: _domain,
-            onChanged: (v) => _account.domain = v,
+            onChanged: (v) {
+              _account.domain = v;
+              // Known provider quirk: amarip.net is a Semux gateway with
+              // UDP SIP on 5060 and no WSS — never default it to WSS.
+              if (v.trim().toLowerCase() == 'amarip.net' &&
+                  _account.transport == 'WSS') {
+                setState(() {
+                  _account.transport = 'UDP';
+                  _account.port = 5060;
+                  _port.text = '5060';
+                });
+              }
+            },
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            decoration: const InputDecoration(
+                labelText: 'SIP server host (optional)',
+                hintText: 'Leave blank to use the domain',
+                border: OutlineInputBorder()),
+            controller: _serverHost,
+            onChanged: (v) => _account.serverHost = v,
           ),
           const SizedBox(height: 12),
           TextField(
@@ -738,29 +1073,64 @@ class _AccountEditorScreenState extends State<AccountEditorScreen> {
                 _account.port = int.tryParse(v) ?? _account.port,
           ),
           const SizedBox(height: 12),
-          TextField(
-            decoration: const InputDecoration(
-                labelText: 'WebSocket URL (optional)',
-                hintText: 'wss://pbx.example.com:8089/ws',
-                helperText:
-                    'Leave blank to auto-derive wss://<domain>:8089/ws',
-                border: OutlineInputBorder()),
-            controller: _wsUrl,
-            onChanged: (v) => _account.wsUrl = v,
-          ),
-          const SizedBox(height: 12),
           DropdownButtonFormField<String>(
             initialValue: _account.transport,
             decoration: const InputDecoration(
                 labelText: 'Transport', border: OutlineInputBorder()),
             items: const [
-              DropdownMenuItem(value: 'WSS', child: Text('WSS (WebSocket Secure)')),
-              DropdownMenuItem(value: 'TCP', child: Text('TCP (raw SIP over TCP)')),
+              DropdownMenuItem(
+                  value: 'WSS', child: Text('WSS — WebSocket Secure')),
+              DropdownMenuItem(
+                  value: 'UDP', child: Text('UDP — raw SIP (Android)')),
+              DropdownMenuItem(
+                  value: 'TCP', child: Text('TCP — raw SIP over TCP')),
+              DropdownMenuItem(
+                  value: 'TLS', child: Text('TLS — encrypted SIP (Android)')),
             ],
             onChanged: (v) {
-              if (v != null) setState(() => _account.transport = v);
+              if (v == null) return;
+              setState(() {
+                _account.transport = v;
+                _applyTransportDefault(v);
+              });
             },
           ),
+          const SizedBox(height: 8),
+          Text(
+            switch (_account.transport) {
+              'UDP' =>
+                'Native Linphone engine (Android only). Works with plain SIP gateways like amarip.net on port 5060.',
+              'TLS' =>
+                'Native Linphone engine (Android only). Encrypted SIP, usually port 5061.',
+              'TCP' => 'SIP over TCP via the WebSocket engine.',
+              _ =>
+                'SIP over WebSocket — works on Android and Windows. Needs a server with a WSS endpoint.',
+            },
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          if (isWss) ...[
+            const SizedBox(height: 12),
+            TextField(
+              decoration: const InputDecoration(
+                  labelText: 'WebSocket URL (optional)',
+                  hintText: 'wss://pbx.example.com:8089/ws',
+                  helperText:
+                      'Leave blank to auto-derive wss://<domain>:8089/ws',
+                  border: OutlineInputBorder()),
+              controller: _wsUrl,
+              onChanged: (v) => _account.wsUrl = v,
+            ),
+          ],
+          if (isNative)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Text(
+                'UDP/TLS accounts run on the native Linphone engine (Android only). '
+                'On Windows this account will show a clear error instead of hanging — '
+                'use WSS there, or the Android app.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
           const SizedBox(height: 12),
           TextField(
             decoration: const InputDecoration(
@@ -779,6 +1149,7 @@ class _AccountEditorScreenState extends State<AccountEditorScreen> {
           ),
           const SizedBox(height: 12),
           SwitchListTile(
+            contentPadding: EdgeInsets.zero,
             title: const Text('Register on startup'),
             value: _account.registerOnStartup,
             onChanged: (v) => setState(() => _account.registerOnStartup = v),

@@ -1,7 +1,7 @@
 name: xcall
 description: "XCALL - beautiful SIP softphone for Android and Windows."
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   sdk: ^3.9.0
@@ -13,6 +13,11 @@ dependencies:
   # SIP over WebSocket + WebRTC audio/video (Asterisk / FreePBX / FreeSWITCH / 3CX / Kamailio with WSS)
   sip_ua: ^1.1.0
   flutter_webrtc: ^1.7.0
+  # Native SIP (UDP / TLS) via Linphone — Android only in v1.1. Maintained
+  # by vialerapp.com (AGPL-3.0, Linphone SDK 5.5.x). No maintained Flutter
+  # Linphone plugin exists for Windows, so Windows stays WSS-only in v1.1
+  # (see README + lib/services/linphone_service.dart).
+  flutter_phone_lib: ^1.0.15
   # Native incoming-call UI (CallKit on iOS, full-screen incoming + ConnectionService on Android).
   # Mobile-only: every call is guarded by Platform.isAndroid / isIOS so Windows compiles and runs.
   flutter_callkit_incoming: ^3.1.6

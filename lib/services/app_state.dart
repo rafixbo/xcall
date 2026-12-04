@@ -15,6 +15,7 @@ import 'package:uuid/uuid.dart';
 
 import '../models.dart';
 import 'callkit_service.dart';
+import 'linphone_service.dart';
 import 'push_service.dart';
 import 'sip_service.dart';
 
@@ -31,15 +32,50 @@ class AppState extends ChangeNotifier {
       onCallState: _onCallState,
       onMessage: _onSipMessage,
       onMwi: _onMwi,
-      onTransport: (_, __) {},
+      onTransport: _onTransport,
+    ));
+    _lin = LinphoneService(SipCallbacks(
+      onRegistration: _onRegistration,
+      onIncomingCall: _onIncomingCall,
+      onCallState: _onCallState,
+      onMessage: _onSipMessage,
+      onMwi: _onMwi,
+      onTransport: _onTransport,
     ));
     _push = PushService(onIncomingPush: _onIncomingPush);
   }
 
   late final SipService _sip;
+  late final LinphoneService _lin;
   late final PushService _push;
   PushService get push => _push;
   SipService get sip => _sip;
+
+  /// The engine a call/account runs on. WSS/TCP → sip_ua (all platforms);
+  /// UDP/TLS → native Linphone (Android only).
+  SipEngine _engineFor(ActiveCall c) => c.isNative ? _lin : _sip;
+  SipEngine _engineForAccount(SipAccount a) =>
+      a.usesNativeEngine ? _lin : _sip;
+
+  // ---- diagnostics (v1.1) ----------------------------------------------------
+  /// Per-account connection diagnostics — endpoint tried, transport state,
+  /// last cause, last attempt time, recent log. Never again "Registering…"
+  /// with no explanation.
+  final Map<String, AccountDiagnostics> diagnostics = {};
+
+  AccountDiagnostics _diagFor(String accountId, [SipAccount? account]) {
+    final d = diagnostics.putIfAbsent(
+      accountId,
+      () => AccountDiagnostics(
+          endpoint: account?.attemptedEndpoint ?? ''),
+    );
+    if (account != null) d.endpoint = account.attemptedEndpoint;
+    return d;
+  }
+
+  void _diagLog(String accountId, String line) {
+    _diagFor(accountId).addLine(line);
+  }
 
   bool _ready = false;
   bool get ready => _ready;
@@ -120,12 +156,7 @@ class AppState extends ChangeNotifier {
         final pw = await _readPassword(account.id);
         if (pw != null && pw.isNotEmpty) {
           regStates[account.id] = RegState.registering;
-          unawaited(_sip.startAccount(
-            account,
-            pw,
-            echoCancellation: echoCancellation,
-            noiseSuppression: noiseSuppression,
-          ));
+          unawaited(_startAccountEngine(account, pw));
         } else {
           regStates[account.id] = RegState.failed;
           regReasons[account.id] = 'No password saved — edit the account.';
@@ -300,11 +331,60 @@ class AppState extends ChangeNotifier {
     if (account.registerOnStartup) {
       regStates[account.id] = RegState.registering;
       notifyListeners();
-      await _sip.startAccount(account, password,
-          echoCancellation: echoCancellation,
-          noiseSuppression: noiseSuppression);
+      await _startAccountEngine(account, password);
     }
     notifyListeners();
+  }
+
+  /// Route an account to its engine and start registration, logging the
+  /// attempt in Diagnostics first. WSS/TCP → sip_ua; UDP/TLS → Linphone
+  /// (Android) or an immediate clear failure (Windows, v1.1).
+  Future<void> _startAccountEngine(SipAccount account, String password) async {
+    final diag = _diagFor(account.id, account);
+    diag.lastAttemptAt = DateTime.now();
+    diag.transportState = '';
+    _diagLog(account.id,
+        'Registering via ${account.transport} → ${account.attemptedEndpoint}');
+    // Stop the other engine's session for THIS account (transport changed).
+    if (account.usesNativeEngine) {
+      await _sip.stopAccount(account.id);
+      await _lin.startAccount(account, password);
+    } else {
+      await _lin.stopAccount(account.id);
+      await _sip.startAccount(
+        account,
+        password,
+        echoCancellation: echoCancellation,
+        noiseSuppression: noiseSuppression,
+      );
+    }
+  }
+
+  /// "Test connection" — (re)registers and waits up to 16s for a terminal
+  /// result, then returns a human-readable outcome for the Diagnostics
+  /// sheet. Never hangs: the engines fail at 15s by themselves.
+  Future<String> testConnection(String accountId) async {
+    final account = accounts.firstWhere((a) => a.id == accountId);
+    final pw = await _readPassword(accountId);
+    if (pw == null || pw.isEmpty) {
+      return 'No password saved — edit the account and enter its password.';
+    }
+    regStates[accountId] = RegState.registering;
+    regReasons[accountId] = 'Testing…';
+    notifyListeners();
+    await _startAccountEngine(account, pw);
+    for (var i = 0; i < 32; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      final s = regStates[accountId];
+      if (s != RegState.registering) {
+        if (s == RegState.registered) {
+          return 'Registered ✓ via ${account.transport} (${account.attemptedEndpoint})';
+        }
+        return regReasons[accountId] ??
+            'Registration failed — see Diagnostics for the reason.';
+      }
+    }
+    return 'Still registering after 16s — see Diagnostics (the 15s timeout should have fired; if this persists, report it).';
   }
 
   /// Update account fields WITHOUT touching the stored password
@@ -324,9 +404,7 @@ class AppState extends ChangeNotifier {
       if (pw != null && pw.isNotEmpty) {
         regStates[account.id] = RegState.registering;
         notifyListeners();
-        await _sip.startAccount(account, pw,
-            echoCancellation: echoCancellation,
-            noiseSuppression: noiseSuppression);
+        await _startAccountEngine(account, pw);
       }
     }
     notifyListeners();
@@ -334,10 +412,12 @@ class AppState extends ChangeNotifier {
 
   Future<void> deleteAccount(String accountId) async {
     await _sip.stopAccount(accountId);
+    await _lin.stopAccount(accountId);
     accounts.removeWhere((a) => a.id == accountId);
     await _writePassword(accountId, '');
     regStates.remove(accountId);
     regReasons.remove(accountId);
+    diagnostics.remove(accountId);
     if (activeAccountId == accountId) {
       activeAccountId = accounts.firstOrNull?.id;
     }
@@ -362,13 +442,12 @@ class AppState extends ChangeNotifier {
     }
     regStates[accountId] = RegState.registering;
     notifyListeners();
-    await _sip.startAccount(account, pw,
-        echoCancellation: echoCancellation,
-        noiseSuppression: noiseSuppression);
+    await _startAccountEngine(account, pw);
   }
 
   Future<void> unregisterAccount(String accountId) async {
     await _sip.stopAccount(accountId);
+    await _lin.stopAccount(accountId);
     regStates[accountId] = RegState.unregistered;
     regReasons[accountId] = '';
     notifyListeners();
@@ -378,18 +457,33 @@ class AppState extends ChangeNotifier {
   void _onRegistration(String accountId, RegState state, String reason) {
     regStates[accountId] = state;
     regReasons[accountId] = reason;
+    final diag = _diagFor(accountId);
+    diag.lastCause = reason;
+    if (reason.isNotEmpty) {
+      final short = reason.length > 180 ? '${reason.substring(0, 180)}…' : reason;
+      _diagLog(accountId, '${state.name.toUpperCase()}: $short');
+    } else {
+      _diagLog(accountId, state.name.toUpperCase());
+    }
+    notifyListeners();
+  }
+
+  void _onTransport(String accountId, String info) {
+    final diag = _diagFor(accountId);
+    diag.transportState = info;
+    _diagLog(accountId, info);
     notifyListeners();
   }
 
   void _onIncomingCall(ActiveCall call) {
     if (blockedNumbers.contains(call.remoteNumber)) {
-      _sip.hangupCall(call);
+      _engineFor(call).hangupCall(call);
       _addRecent(call, CallDirection.missed, note: 'Blocked');
       _notify('Blocked call', 'Blocked incoming call from ${call.displayName}');
       return;
     }
     if (dnd) {
-      _sip.hangupCall(call);
+      _engineFor(call).hangupCall(call);
       _addRecent(call, CallDirection.missed, note: 'Do Not Disturb');
       _notify('Missed call', 'Missed call from ${call.displayName} (DND on)');
       unawaited(_push.showMissedCall(call.displayName));
@@ -401,11 +495,15 @@ class AppState extends ChangeNotifier {
         HapticFeedback.vibrate();
       } catch (_) {}
     }
-    unawaited(CallKitService.showIncoming(
-      id: call.callKitId ?? call.id,
-      name: call.displayName,
-      handle: call.remoteNumber,
-    ));
+    // Native (Linphone) calls already show through Android Telecom — do
+    // NOT also push them through CallKit, or the user gets two native UIs.
+    if (!call.isNative) {
+      unawaited(CallKitService.showIncoming(
+        id: call.callKitId ?? call.id,
+        name: call.displayName,
+        handle: call.remoteNumber,
+      ));
+    }
     notifyListeners();
     if (autoAnswer) {
       _autoAnswerTimer?.cancel();
@@ -421,7 +519,7 @@ class AppState extends ChangeNotifier {
         unawaited(CallKitService.setConnected(call.callKitId!));
       }
       if (speakerDefault && !call.speaker) {
-        _sip.setSpeaker(call, true);
+        _engineFor(call).setSpeaker(call, true);
       }
     }
     if (call.state == ActiveCallState.ended ||
@@ -549,14 +647,16 @@ class AppState extends ChangeNotifier {
     if (regStates[account.id] != RegState.registered) {
       return 'Account ${account.username} is not registered (${regStates[account.id]?.label ?? 'unknown'}). Check Settings → Accounts.';
     }
-    final call = await _sip.makeCall(account.id, target, video: video);
+    final call = await _engineForAccount(account).makeCall(account.id, target, video: video);
     if (call == null) return 'Could not place the call — not connected to the server.';
     currentCall = call;
-    unawaited(CallKitService.showOutgoing(
-      id: call.callKitId ?? call.id,
-      name: _nameFor(target) ?? target,
-      handle: target,
-    ));
+    if (!call.isNative) {
+      unawaited(CallKitService.showOutgoing(
+        id: call.callKitId ?? call.id,
+        name: _nameFor(target) ?? target,
+        handle: target,
+      ));
+    }
     notifyListeners();
     return null;
   }
@@ -565,7 +665,7 @@ class AppState extends ChangeNotifier {
     final call = currentCall;
     if (call == null) return;
     _autoAnswerTimer?.cancel();
-    await _sip.answerCall(call);
+    await _engineFor(call).answerCall(call);
     if (call.isDemo) {
       call.state = ActiveCallState.connected;
       call.connectedAt = DateTime.now();
@@ -578,7 +678,7 @@ class AppState extends ChangeNotifier {
     if (call == null) return;
     _autoAnswerTimer?.cancel();
     // For demo calls the SIP callback records the missed call + notifies.
-    await _sip.hangupCall(call);
+    await _engineFor(call).hangupCall(call);
     notifyListeners();
   }
 
@@ -586,42 +686,42 @@ class AppState extends ChangeNotifier {
     final call = currentCall;
     if (call == null) return;
     // For demo calls the SIP callback records the recent + restores a held call.
-    await _sip.hangupCall(call);
+    await _engineFor(call).hangupCall(call);
     notifyListeners();
   }
 
   void toggleMute() {
     final call = currentCall;
     if (call == null) return;
-    _sip.muteCall(call, !call.muted);
+    _engineFor(call).muteCall(call, !call.muted);
     notifyListeners();
   }
 
   void toggleHold() {
     final call = currentCall;
     if (call == null) return;
-    _sip.holdCall(call, !call.held);
+    _engineFor(call).holdCall(call, !call.held);
     notifyListeners();
   }
 
   void toggleSpeaker() {
     final call = currentCall;
     if (call == null) return;
-    _sip.setSpeaker(call, !call.speaker);
+    _engineFor(call).setSpeaker(call, !call.speaker);
     notifyListeners();
   }
 
   void sendDtmf(String tone) {
     final call = currentCall;
     if (call == null) return;
-    _sip.sendDtmf(call, tone);
+    _engineFor(call).sendDtmf(call, tone);
   }
 
   Future<String?> blindTransfer(String target) async {
     final call = currentCall;
     if (call == null) return 'No active call.';
     if (call.isDemo) return 'Transfer needs a real SIP call (demo call).';
-    _sip.blindTransfer(call, target);
+    _engineFor(call).blindTransfer(call, target);
     return null;
   }
 
@@ -631,7 +731,7 @@ class AppState extends ChangeNotifier {
     final call = currentCall;
     if (call == null) return 'No active call.';
     if (call.isDemo) return 'Transfer needs a real SIP call (demo call).';
-    _sip.holdCall(call, true);
+    _engineFor(call).holdCall(call, true);
     final err = await dial(target);
     return err;
   }
@@ -641,7 +741,11 @@ class AppState extends ChangeNotifier {
       return 'No held call to transfer.';
     }
     final first = heldCalls.first;
-    _sip.blindTransfer(first, currentCall!.remoteNumber);
+    if (first.isNative) {
+      await _lin.completeAttendedTransfer();
+    } else {
+      _sip.blindTransfer(first, currentCall!.remoteNumber);
+    }
     return null;
   }
 
@@ -650,12 +754,12 @@ class AppState extends ChangeNotifier {
     final call = currentCall;
     if (call == null) return 'No active call.';
     if (call.isDemo) return 'Add call needs a real SIP call (demo call).';
-    _sip.holdCall(call, true);
+    _engineFor(call).holdCall(call, true);
     heldCalls.add(call);
     final err = await dial(target);
     if (err != null) {
       heldCalls.remove(call);
-      _sip.holdCall(call, false);
+      _engineFor(call).holdCall(call, false);
     }
     return err;
   }
@@ -663,10 +767,10 @@ class AppState extends ChangeNotifier {
   void swapCalls() {
     if (heldCalls.isEmpty || currentCall == null) return;
     final other = heldCalls.removeLast();
-    _sip.holdCall(currentCall!, true);
+    _engineFor(currentCall!).holdCall(currentCall!, true);
     heldCalls.add(currentCall!);
     currentCall = other;
-    _sip.holdCall(other, false);
+    _engineFor(other).holdCall(other, false);
     notifyListeners();
   }
 
@@ -785,6 +889,13 @@ class AppState extends ChangeNotifier {
       await _saveAll();
       notifyListeners();
       return 'No registered SIP account — message saved as failed. SIP MESSAGE needs a server that supports it.';
+    }
+    if (account.usesNativeEngine) {
+      // flutter_phone_lib exposes no SIP MESSAGE API.
+      msg.status = MsgStatus.failed;
+      await _saveAll();
+      notifyListeners();
+      return 'SIP MESSAGE is not available on UDP/TLS accounts in v1.1 (the Linphone plugin has no messaging API) — use a WSS account for SMS.';
     }
     final ok = await _sip.sendSipMessage(account.id, peer, body);
     msg.status = ok ? MsgStatus.sent : MsgStatus.failed;

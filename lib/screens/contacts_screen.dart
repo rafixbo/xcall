@@ -159,7 +159,8 @@ class _ContactsScreenState extends State<ContactsScreen>
     }
     return ListView(
       children: [
-        ...local.map((c) => _contactTile(context, state, c)),
+        ...local.asMap().entries.map((e) =>
+            Stagger(index: e.key, child: _contactTile(context, state, e.value))),
         if (phoneContacts.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
@@ -169,11 +170,14 @@ class _ContactsScreenState extends State<ContactsScreen>
                     .titleSmall
                     ?.copyWith(fontWeight: FontWeight.w800)),
           ),
-        ...phoneContacts.map((c) {
+        ...phoneContacts.asMap().entries.map((e) {
+          final c = e.value;
           final number =
               c.phones.isNotEmpty ? c.phones.first.number : '';
           final displayName = c.displayName ?? 'Unknown';
-          return ListTile(
+          return Stagger(
+            index: local.length + e.key,
+            child: ListTile(
             leading: XAvatar(name: displayName, size: 46),
             title: Text(displayName),
             subtitle: Text(number),
@@ -194,6 +198,7 @@ class _ContactsScreenState extends State<ContactsScreen>
                         : () => widget.onCall(number)),
               ],
             ),
+            ),
           );
         }),
       ],
@@ -211,8 +216,8 @@ class _ContactsScreenState extends State<ContactsScreen>
       );
     }
     return ListView(
-      children: favorites
-          .map((c) => _contactTile(context, state, c))
+      children: favorites.asMap().entries
+          .map((e) => Stagger(index: e.key, child: _contactTile(context, state, e.value)))
           .toList(),
     );
   }

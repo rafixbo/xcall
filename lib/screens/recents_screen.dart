@@ -134,7 +134,9 @@ class _RecentsScreenState extends State<RecentsScreen> {
                         CallDirection.outgoing => Colors.blue,
                         CallDirection.missed => XColors.danger,
                       };
-                      return Dismissible(
+                      return Stagger(
+                        index: i,
+                        child: Dismissible(
                         key: ValueKey(r.id),
                         direction: DismissDirection.endToStart,
                         background: Container(
@@ -188,6 +190,7 @@ class _RecentsScreenState extends State<RecentsScreen> {
                             );
                             if (ok == true) state.deleteRecent(r.id);
                           },
+                        ),
                         ),
                       );
                     },

@@ -140,9 +140,19 @@ class DialpadScreenState extends State<DialpadScreen> {
                     const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
                 decoration: BoxDecoration(
                   color: Theme.of(context).cardColor,
-                  borderRadius: BorderRadius.circular(20),
+                  borderRadius: BorderRadius.circular(24),
                   border: Border.all(
-                      color: Theme.of(context).dividerColor.withValues(alpha: 0.4)),
+                      color: Theme.of(context).dividerColor.withValues(alpha: 0.7)),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha:
+                          Theme.of(context).brightness == Brightness.dark
+                              ? 0.28
+                              : 0.05),
+                      blurRadius: 16,
+                      offset: const Offset(0, 6),
+                    ),
+                  ],
                 ),
                 child: Row(
                   children: [
@@ -150,8 +160,9 @@ class DialpadScreenState extends State<DialpadScreen> {
                       child: Text(
                         _number.text.isEmpty ? 'Enter number or SIP address' : _number.text,
                         style: TextStyle(
-                          fontSize: 24,
-                          fontWeight: FontWeight.w600,
+                          fontSize: 34,
+                          fontWeight: FontWeight.w300,
+                          letterSpacing: -0.5,
                           color: _number.text.isEmpty
                               ? Theme.of(context).hintColor
                               : null,
@@ -265,9 +276,10 @@ class DialpadScreenState extends State<DialpadScreen> {
                 children: [
                   _CallButton(
                     icon: Icons.videocam_rounded,
-                    color: XColors.darkSurface,
+                    color: XColors.emerald,
                     iconColor: Colors.white,
                     label: 'Video',
+                    muted: true,
                     onTap: () => _call(video: true),
                   ),
                   const SizedBox(width: 24),
@@ -282,9 +294,10 @@ class DialpadScreenState extends State<DialpadScreen> {
                   const SizedBox(width: 24),
                   _CallButton(
                     icon: Icons.history_rounded,
-                    color: XColors.darkSurface,
+                    color: XColors.emerald,
                     iconColor: Colors.white,
                     label: 'Recents',
+                    muted: true,
                     onTap: widget.onNavigateToRecents,
                   ),
                 ],
@@ -424,6 +437,7 @@ class _CallButton extends StatelessWidget {
     required this.label,
     required this.onTap,
     this.big = false,
+    this.muted = false,
   });
   final IconData icon;
   final Color color;
@@ -431,26 +445,44 @@ class _CallButton extends StatelessWidget {
   final String label;
   final VoidCallback onTap;
   final bool big;
+  final bool muted;
 
   @override
   Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final bg =
+        muted ? (dark ? XColors.darkSurface : Colors.white) : color;
+    final fg = muted
+        ? Theme.of(context).textTheme.bodyLarge?.color ?? Colors.white
+        : iconColor;
     return Column(
       children: [
-        Material(
-          color: color,
-          shape: const CircleBorder(),
-          elevation: 4,
-          child: InkWell(
-            customBorder: const CircleBorder(),
-            onTap: () {
-              HapticFeedback.mediumImpact();
-              onTap();
-            },
-            child: SizedBox(
-              width: big ? 76 : 60,
-              height: big ? 76 : 60,
-              child: Icon(icon, color: iconColor, size: big ? 34 : 26),
+        XPressable(
+          onTap: () {
+            HapticFeedback.mediumImpact();
+            onTap();
+          },
+          child: Container(
+            width: big ? 76 : 60,
+            height: big ? 76 : 60,
+            decoration: BoxDecoration(
+              color: bg,
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: muted
+                    ? Theme.of(context).dividerColor
+                    : Colors.transparent,
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: (muted ? Colors.black : color)
+                      .withValues(alpha: dark ? 0.3 : 0.12),
+                  blurRadius: 14,
+                  offset: const Offset(0, 5),
+                ),
+              ],
             ),
+            child: Icon(icon, color: fg, size: big ? 34 : 26),
           ),
         ),
         const SizedBox(height: 5),

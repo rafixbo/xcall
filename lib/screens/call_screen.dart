@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -19,21 +20,11 @@ class CallScreen extends StatefulWidget {
 }
 
 class _CallScreenState extends State<CallScreen> {
-  Timer? _ticker;
   bool _showDtmf = false;
   final TextEditingController _transferNumber = TextEditingController();
 
   @override
-  void initState() {
-    super.initState();
-    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
-  }
-
-  @override
   void dispose() {
-    _ticker?.cancel();
     _transferNumber.dispose();
     super.dispose();
   }
@@ -145,19 +136,26 @@ class _IncomingView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = context.read<AppState>();
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
-      child: Column(
-        children: [
-          const SizedBox(height: 20),
-          Text(
-            call.isDemo ? 'Incoming call · DEMO' : 'Incoming call',
-            style: TextStyle(
-                color: Colors.white.withValues(alpha: 0.65),
-                fontSize: 14,
-                letterSpacing: 1.2),
-          ),
+    return Stack(
+      children: [
+        // Soft blurred glow behind the avatar — one static blur layer,
+        // never re-blurred per frame (see BUILD_RECORD smoothness notes).
+        const Center(
+          child: _IncomingGlow(),
+        ),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+          child: Column(
+            children: [
+              const SizedBox(height: 20),
+              Text(
+                call.isDemo ? 'Incoming call · DEMO' : 'Incoming call',
+                style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.65),
+                    fontSize: 14,
+                    letterSpacing: 1.2),
+              ),
           if (call.accountId != null) ...[
             const SizedBox(height: 6),
             Text(
@@ -217,7 +215,30 @@ class _IncomingView extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
-        ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// One static blurred glow behind the incoming-call avatar. It is a single
+/// blur layer painted once — never re-blurred per frame.
+class _IncomingGlow extends StatelessWidget {
+  const _IncomingGlow();
+
+  @override
+  Widget build(BuildContext context) {
+    return ImageFiltered(
+      imageFilter: ui.ImageFilter.blur(sigmaX: 70, sigmaY: 70),
+      child: Container(
+        width: 220,
+        height: 220,
+        decoration: BoxDecoration(
+          color: XColors.emerald.withValues(alpha: 0.35),
+          shape: BoxShape.circle,
+        ),
       ),
     );
   }
@@ -238,15 +259,6 @@ class _InCallView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
-    final connected = call.state == ActiveCallState.connected;
-    final status = switch (call.state) {
-      ActiveCallState.initiating => 'Calling…',
-      ActiveCallState.ringing => 'Ringing…',
-      ActiveCallState.connected => fmtDuration(call.durationSeconds),
-      ActiveCallState.held => 'On hold · ${fmtDuration(call.durationSeconds)}',
-      ActiveCallState.ended => 'Call ended',
-      ActiveCallState.failed => 'Call failed${call.endReason != null ? ' — ${call.endReason}' : ''}',
-    };
     final hasVideo = call.isVideo && call.remoteStream != null;
     return Container(
       width: double.infinity,
@@ -295,20 +307,9 @@ class _InCallView extends StatelessWidget {
                     color: Colors.white.withValues(alpha: 0.6),
                     fontSize: 16)),
             const SizedBox(height: 14),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Text(status,
-                    style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.8),
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600)),
-                if (!connected) ...[
-                  const SizedBox(width: 10),
-                  const TypingDots(),
-                ],
-              ],
-            ),
+            // Own 1s ticker: only this line rebuilds, never the whole
+            // call screen (v1 rebuilt everything every second).
+            _CallTimer(call: call),
             const Spacer(),
           ],
           if (showDtmf) _DtmfPad(onTone: (t) => state.sendDtmf(t)),
@@ -432,14 +433,21 @@ class _InCallView extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 26),
-          GestureDetector(
+          XPressable(
             onTap: () => state.endCurrent(),
             child: Container(
               width: 76,
               height: 76,
-              decoration: const BoxDecoration(
+              decoration: BoxDecoration(
                 color: XColors.danger,
                 shape: BoxShape.circle,
+                boxShadow: [
+                  BoxShadow(
+                    color: XColors.danger.withValues(alpha: 0.45),
+                    blurRadius: 20,
+                    offset: const Offset(0, 6),
+                  ),
+                ],
               ),
               child: const Icon(Icons.call_end_rounded,
                   color: Colors.white, size: 34),
@@ -496,13 +504,71 @@ class _InCallView extends StatelessWidget {
       builder: (context) => AlertDialog(
         title: const Text('Conference merge'),
         content: const Text(
-            'Merging two calls into a conference needs server-side mixing (or a SIP conference bridge). sip_ua does not expose a merge API, so Merge is disabled in v1.\n\nYou can still hold one call and talk on the other, and swap between them.'),
+            'Merging two calls into a conference needs server-side mixing (or a SIP conference bridge). Neither engine exposes a merge API, so Merge is disabled in v1.1.\n\nYou can still hold one call and talk on the other, and swap between them.'),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(context),
               child: const Text('OK')),
         ],
       ),
+    );
+  }
+}
+
+/// Call status + timer line with its own 1-second ticker, so only this
+/// line rebuilds — v1 ticked the whole CallScreen every second.
+class _CallTimer extends StatefulWidget {
+  const _CallTimer({required this.call});
+  final ActiveCall call;
+
+  @override
+  State<_CallTimer> createState() => _CallTimerState();
+}
+
+class _CallTimerState extends State<_CallTimer> {
+  Timer? _ticker;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final call = widget.call;
+    final connected = call.state == ActiveCallState.connected;
+    final status = switch (call.state) {
+      ActiveCallState.initiating => 'Calling…',
+      ActiveCallState.ringing => 'Ringing…',
+      ActiveCallState.connected => fmtDuration(call.durationSeconds),
+      ActiveCallState.held =>
+        'On hold · ${fmtDuration(call.durationSeconds)}',
+      ActiveCallState.ended => 'Call ended',
+      ActiveCallState.failed =>
+        'Call failed${call.endReason != null ? ' — ${call.endReason}' : ''}',
+    };
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Text(status,
+            style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.8),
+                fontSize: 16,
+                fontWeight: FontWeight.w600)),
+        if (!connected) ...[
+          const SizedBox(width: 10),
+          const TypingDots(),
+        ],
+      ],
     );
   }
 }
@@ -614,27 +680,26 @@ class _CallControl extends StatelessWidget {
             : Colors.white;
     return Opacity(
       opacity: enabled ? 1 : 0.55,
-      child: InkWell(
+      child: XPressable(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(16),
         child: SizedBox(
           width: 72,
           child: Column(
             children: [
               Container(
-                width: 60,
-                height: 60,
+                width: 64,
+                height: 64,
                 decoration: BoxDecoration(
                   color: active
-                      ? XColors.emerald.withValues(alpha: 0.2)
+                      ? XColors.emerald.withValues(alpha: 0.16)
                       : Colors.white10,
                   shape: BoxShape.circle,
                   border: Border.all(
                       color: active
-                          ? XColors.emerald
+                          ? XColors.emerald.withValues(alpha: 0.6)
                           : Colors.white24),
                 ),
-                child: Icon(icon, color: color, size: 26),
+                child: Icon(icon, color: color, size: 27),
               ),
               const SizedBox(height: 5),
               Text(label,
@@ -665,17 +730,23 @@ class _RoundAction extends StatelessWidget {
   Widget build(BuildContext context) {
     return Column(
       children: [
-        Material(
-          color: color,
-          shape: const CircleBorder(),
-          child: InkWell(
-            customBorder: const CircleBorder(),
-            onTap: onTap,
-            child: SizedBox(
-              width: 68,
-              height: 68,
-              child: Icon(icon, color: Colors.white, size: 30),
+        XPressable(
+          onTap: onTap,
+          child: Container(
+            width: 68,
+            height: 68,
+            decoration: BoxDecoration(
+              color: color,
+              shape: BoxShape.circle,
+              boxShadow: [
+                BoxShadow(
+                  color: color.withValues(alpha: 0.4),
+                  blurRadius: 14,
+                  offset: const Offset(0, 4),
+                ),
+              ],
             ),
+            child: Icon(icon, color: Colors.white, size: 30),
           ),
         ),
         const SizedBox(height: 6),

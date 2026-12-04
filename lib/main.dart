@@ -145,6 +145,29 @@ class _ShellState extends State<Shell> {
           icon: Icon(Icons.settings_rounded), label: 'Settings'),
     ];
 
+    // Tab content cross-fades + rises slightly (250ms easeOutCubic) instead
+    // of snapping — part of the v1.1 smoothness pass.
+    final tabBody = AnimatedSwitcher(
+      duration: const Duration(milliseconds: 250),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (child, animation) {
+        final curved =
+            CurvedAnimation(parent: animation, curve: Curves.easeOutCubic);
+        return FadeTransition(
+          opacity: curved,
+          child: SlideTransition(
+            position: Tween<Offset>(
+              begin: const Offset(0, 0.015),
+              end: Offset.zero,
+            ).animate(curved),
+            child: child,
+          ),
+        );
+      },
+      child: KeyedSubtree(key: ValueKey<int>(_tab), child: pages[_tab]),
+    );
+
     final body = Focus(
       autofocus: true,
       onKeyEvent: _onKey,
@@ -160,6 +183,7 @@ class _ShellState extends State<Shell> {
                     selectedIndex: _tab,
                     onDestinationSelected: (i) => setState(() => _tab = i),
                     labelType: NavigationRailLabelType.all,
+                    minWidth: 84,
                     leading: const Padding(
                       padding: EdgeInsets.symmetric(vertical: 16),
                       child: XLogo(size: 36, showWordmark: false),
@@ -171,7 +195,18 @@ class _ShellState extends State<Shell> {
                             ))
                         .toList(),
                   ),
-                Expanded(child: pages[_tab]),
+                // Wide screens: content stays centred at a readable width.
+                Expanded(
+                  child: wide
+                      ? Center(
+                          child: ConstrainedBox(
+                            constraints:
+                                const BoxConstraints(maxWidth: 860),
+                            child: tabBody,
+                          ),
+                        )
+                      : tabBody,
+                ),
               ],
             ),
           // Full-screen call overlay (incoming + in-call).

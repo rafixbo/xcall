@@ -21,6 +21,7 @@ class ActiveCall {
     this.isDemo = false,
     this.isVideo = false,
     this.callKitId,
+    this.isNative = false,
   });
 
   final String id;
@@ -31,6 +32,10 @@ class ActiveCall {
   final bool isDemo;
   final bool isVideo;
   final String? callKitId;
+  /// True when this call runs on the native Linphone engine (UDP/TLS
+  /// accounts on Android). Native calls must NOT also be shown through
+  /// CallKit — Linphone's own Telecom service already shows them.
+  final bool isNative;
 
   ActiveCallState state = ActiveCallState.initiating;
   DateTime startedAt = DateTime.now();
@@ -82,6 +87,24 @@ class _AccountSession {
   RegState regState = RegState.unknown;
   String regReason = '';
   String? password;
+  Timer? regTimer; // 15s registration timeout — never hang on Registering…
+}
+
+/// Common surface of the two SIP engines so AppState can route a call or
+/// an account to the right one without caring which it is.
+///   - [SipService]: sip_ua, SIP over WebSocket (WSS) + TCP — all platforms.
+///   - LinphoneService: native Linphone core, raw UDP/TLS — Android only.
+abstract class SipEngine {
+  Future<ActiveCall?> makeCall(String accountId, String target,
+      {bool video = false});
+  Future<void> answerCall(ActiveCall ac);
+  Future<void> hangupCall(ActiveCall ac);
+  void muteCall(ActiveCall ac, bool mute);
+  void holdCall(ActiveCall ac, bool hold);
+  void sendDtmf(ActiveCall ac, String tone);
+  void blindTransfer(ActiveCall ac, String target);
+  void setSpeaker(ActiveCall ac, bool on);
+  Future<bool> sendSipMessage(String accountId, String target, String body);
 }
 
 /// SIP engine: one SIPUAHelper (own WebSocket + registration) per account,
@@ -89,7 +112,7 @@ class _AccountSession {
 /// SIP server that exposes SIP over WebSocket (WSS) — Asterisk, FreePBX,
 /// FreeSWITCH, 3CX, Kamailio, OpenSIPS. Raw UDP SIP is NOT supported by
 /// the sip_ua stack (see README).
-class SipService {
+class SipService implements SipEngine {
   SipService(this._cb);
 
   final SipCallbacks _cb;
@@ -123,6 +146,19 @@ class SipService {
     session.regReason = 'Connecting…';
     _cb.onRegistration(account.id, RegState.registering, 'Connecting…');
 
+    // 15s registration timeout (v1.1): sip_ua never reports a failure when
+    // the WebSocket itself never connects (e.g. wss://amarip.net:8089/ws
+    // against a gateway with no WSS endpoint) — the UI sat on
+    // "Registering…" forever. Now it fails loudly with the real reason.
+    session.regTimer?.cancel();
+    session.regTimer = Timer(const Duration(seconds: 15), () {
+      if (session.regState != RegState.registering) return;
+      session.regState = RegState.failed;
+      session.regReason = account.transport == 'WSS'
+          ? 'No response from ${account.effectiveWsUrl} in 15s — this server may not offer WebSocket SIP, or the URL/port is wrong. If your provider is a plain SIP gateway, switch Transport to UDP (port 5060).'
+          : 'No response from ${account.attemptedEndpoint} in 15s — check the host/port and your network.';
+      _cb.onRegistration(account.id, RegState.failed, session.regReason);
+    });
     final settings = UaSettings()
       ..webSocketUrl = account.effectiveWsUrl
       ..uri = account.sipUri
@@ -148,6 +184,7 @@ class SipService {
     try {
       await helper.start(settings);
     } catch (e) {
+      session.regTimer?.cancel();
       session.regState = RegState.failed;
       session.regReason = e.toString();
       _cb.onRegistration(account.id, RegState.failed, e.toString());
@@ -157,6 +194,7 @@ class SipService {
   Future<void> stopAccount(String accountId) async {
     final session = _sessions.remove(accountId);
     if (session == null) return;
+    session.regTimer?.cancel();
     try {
       session.helper.stop();
     } catch (_) {}
@@ -169,6 +207,7 @@ class SipService {
   }
 
   /// Place a call. Returns the ActiveCall, or null when not connected.
+  @override
   Future<ActiveCall?> makeCall(
     String accountId,
     String target, {
@@ -311,6 +350,7 @@ class SipService {
     return session.helper.findCall(ac.id);
   }
 
+  @override
   Future<void> answerCall(ActiveCall ac) async {
     if (ac.isDemo) {
       ac.state = ActiveCallState.connected;
@@ -332,6 +372,7 @@ class SipService {
     }
   }
 
+  @override
   Future<void> hangupCall(ActiveCall ac) async {
     if (ac.isDemo) {
       ac.state = ActiveCallState.ended;
@@ -349,6 +390,7 @@ class SipService {
     }
   }
 
+  @override
   void muteCall(ActiveCall ac, bool mute) {
     ac.muted = mute;
     if (ac.isDemo) {
@@ -363,6 +405,7 @@ class SipService {
     }
   }
 
+  @override
   void holdCall(ActiveCall ac, bool hold) {
     if (ac.isDemo) {
       ac.held = hold;
@@ -377,6 +420,7 @@ class SipService {
     }
   }
 
+  @override
   void sendDtmf(ActiveCall ac, String tone) {
     if (ac.isDemo) return;
     _sipCallOf(ac)?.sendDTMF(tone);
@@ -384,6 +428,7 @@ class SipService {
 
   /// Blind transfer (REFER). Attended transfer: put the first call on hold,
   /// call the second party, then refer the first call to the second.
+  @override
   void blindTransfer(ActiveCall ac, String target) {
     if (ac.isDemo) return;
     final session =
@@ -392,6 +437,7 @@ class SipService {
     _sipCallOf(ac)?.refer(_normalizeTarget(target, session.account.domain));
   }
 
+  @override
   void setSpeaker(ActiveCall ac, bool on) {
     ac.speaker = on;
     try {
@@ -402,6 +448,7 @@ class SipService {
 
   /// Send a SIP MESSAGE. Returns true when the stack accepted it.
   /// Delivery receipts depend on the server; v1 reports sent / failed only.
+  @override
   Future<bool> sendSipMessage(
       String accountId, String target, String body) async {
     final session = _sessions[accountId];
@@ -455,6 +502,8 @@ class _Listener implements SipUaHelperListener {
       RegistrationStateEnum.UNREGISTERED => RegState.unregistered,
       _ => RegState.unknown,
     };
+    // A terminal state cancels the 15s timeout timer.
+    if (mapped != RegState.unknown) session.regTimer?.cancel();
     session.regState = mapped;
     session.regReason = state.cause?.toString() ?? '';
     service._cb.onRegistration(

@@ -34,7 +34,7 @@ jobs:
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: xcall-android-apk-v1
+          name: xcall-android-apk-v1.1
           path: |
             build/app/outputs/flutter-apk/app-release.apk
             build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
@@ -62,11 +62,11 @@ jobs:
       - name: Zip Windows release
         shell: pwsh
         run: |
-          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath xcall-windows-v1.zip
-          Get-ChildItem xcall-windows-v1.zip | Select-Object Name, Length
+          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath xcall-windows-v1.1.zip
+          Get-ChildItem xcall-windows-v1.1.zip | Select-Object Name, Length
       - name: Upload Windows zip
         uses: actions/upload-artifact@v4
         with:
-          name: xcall-windows-v1
-          path: xcall-windows-v1.zip
+          name: xcall-windows-v1.1
+          path: xcall-windows-v1.1.zip
           if-no-files-found: error

@@ -6,12 +6,21 @@ plugins {
 
 android {
     namespace = "com.rafixbo.xcall"
-    compileSdk = flutter.compileSdkVersion
+    // flutter_local_notifications 23.x (and flutter_webrtc's androidx.core)
+    // require compileSdk 37 — Flutter 3.47's default is 36, which fails at
+    // :app:checkReleaseAarMetadata. AGP 9.1.0 accepts 37 (its "max
+    // recommended 36" is a recommendation, not a block).
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
+    }
+
+    dependencies {
+        coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
     }
 
     defaultConfig {

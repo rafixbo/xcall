@@ -46,9 +46,14 @@ target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 # redefinitions: sockaddr, fd_set, ...). Without this, the plugin fails to
 # compile with C2011/C2220 in ws2def.h/winsock2.h.
 # NOMINMAX: keep std::min/std::max usable (windows.h macros otherwise win).
+# _CRT_SECURE_NO_WARNINGS: MSVC flags snprintf as C4996-deprecated and the
+# Flutter build treats warnings as errors (/WX). The snprintf call is
+# bounds-checked (fixed 8-byte buffer), so silencing the deprecation is
+# safe here.
 target_compile_definitions(${PLUGIN_NAME} PRIVATE
   WIN32_LEAN_AND_MEAN
   NOMINMAX
+  _CRT_SECURE_NO_WARNINGS
 )
 
 # Source include directories and library dependencies. Add any plugin-specific
